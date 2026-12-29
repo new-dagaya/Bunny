@@ -1,0 +1,6 @@
+{
+  "name": "BaileysBot Kit",
+  "description": "Production-ready Node.js WhatsApp bot generator and Render Docker deployment studio using @whiskeysockets/baileys.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
