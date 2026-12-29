@@ -194,7 +194,7 @@ export default function App() {
                   Bunny WA Bot — Node 20 WhatsApp Bot Kit
                 </h1>
                 <p className="text-sm sm:text-[15px] text-slate-600 leading-relaxed">
-                  Complete @whiskeysockets/baileys v7 bot with Pairing Code/QR auth, Express uptime route, quoted Status Saver, YouTube MP3 downloader, TikTok downloader, .dp/.pp lookup, .fulldp blur-pad setter, .vdo notes, Anti-Delete, View-Once Saver, .ping, and .menu.
+                  Complete @whiskeysockets/baileys v7+ bot with Pairing Code/QR auth, Express uptime route, .update GitHub self-updater, .fb, .ig, .tiktok, .dp, .fulldp (640×640), .vdo, quoted Status Saver, Anti-Delete, View-Once Saver, .ping, and .menu.
                 </p>
               </div>
 
@@ -277,23 +277,21 @@ export default function App() {
                       <dd className="font-mono tabular-nums text-slate-900">{config.port}</dd>
                     </div>
                     <div className="py-2 flex items-center justify-between gap-2">
-                      <dt className="text-slate-500">Song command</dt>
+                      <dt className="text-slate-500">Downloaders</dt>
                       <dd className="font-mono text-slate-900">
-                        {config.enableSongDownloader
-                          ? `${config.commandPrefix}${config.songCommand} (${config.audioQuality})`
-                          : 'Disabled'}
+                        {config.commandPrefix}fb · {config.commandPrefix}ig · {config.commandPrefix}tt
                       </dd>
                     </div>
                     <div className="py-2 flex items-center justify-between gap-2">
                       <dt className="text-slate-500">Status saver</dt>
                       <dd className="font-mono text-slate-900">
-                        {config.enableStatusSaver ? 'On' : 'Off'}
+                        {config.enableStatusSaver ? 'On (Quoted)' : 'Off'}
                       </dd>
                     </div>
                     <div className="py-2 flex items-center justify-between gap-2">
-                      <dt className="text-slate-500">Deno runtime</dt>
+                      <dt className="text-slate-500">Self-update</dt>
                       <dd className="font-mono text-slate-900">
-                        {config.includeDeno ? 'Included' : 'Omitted'}
+                        {config.commandPrefix}update
                       </dd>
                     </div>
                     <div className="py-2 flex items-center justify-between gap-2">

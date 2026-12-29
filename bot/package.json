@@ -1,7 +1,7 @@
 {
   "name": "bunny-wa-bot",
-  "version": "2.0.0",
-  "description": "Bunny WA Bot — Production WhatsApp bot powered by @whiskeysockets/baileys for Google Colab, Docker, and Render.",
+  "version": "2.1.0",
+  "description": "Bunny WA Bot — Production WhatsApp bot powered by @whiskeysockets/baileys v7+ (ESM) for Node.js 20+, Google Colab, Docker, and Render.",
   "type": "module",
   "main": "index.js",
   "engines": {
@@ -17,8 +17,6 @@
     "express": "^4.21.2",
     "jimp": "0.22.12",
     "pino": "^9.6.0",
-    "qrcode-terminal": "^0.12.0",
-    "youtubei.js": "latest",
-    "yt-search": "^2.12.1"
+    "qrcode-terminal": "^0.12.0"
   }
 }

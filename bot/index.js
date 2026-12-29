@@ -11,56 +11,52 @@ import makeWASocket, {
 import { Boom } from '@hapi/boom';
 import pino from 'pino';
 import qrcode from 'qrcode-terminal';
-import path from 'node:path';
 import Jimp from 'jimp';
-import ytSearch from 'yt-search';
-import { Innertube, Utils } from 'youtubei.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
-import { createWriteStream, existsSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 
 // ---------------------------------------------------------------------------
 // Configuration
 // ---------------------------------------------------------------------------
 const BOT_NAME = 'Bunny WA Bot';
 const PORT = Number(process.env.PORT) || 3000;
-const AUTH_DIR = path.resolve(process.env.AUTH_DIR || 'auth_info');
+const AUTH_DIR_NAME = process.env.AUTH_DIR || 'auth_info';
+const AUTH_DIR = path.resolve(AUTH_DIR_NAME);
 const COMMAND_PREFIX = process.env.COMMAND_PREFIX || '.';
 const PAIRING_PHONE = (process.env.PHONE_NUMBER || '').replace(/\D/g, '');
 const LOG_LEVEL = process.env.LOG_LEVEL || 'silent';
 const TIMEZONE = 'Asia/Colombo';
 
-const execFileAsync = promisify(execFile);
-const AUDIO_QUALITY = '192K';
-const MAX_SONG_SECONDS = 900; // 15 minutes cap
-const MAX_AUDIO_BYTES = 45 * 1024 * 1024; // 45 MB safety limit
+const GITHUB_UPDATE_ZIP_URL =
+  process.env.UPDATE_ZIP_URL ||
+  'https://github.com/new-dagaya/Bunny/archive/refs/heads/main.zip';
+const TIKTOK_API_URL = process.env.TIKTOK_API_URL || 'https://www.tikwm.com/api/';
+const MOBILE_USER_AGENT =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36';
+
 const MAX_VIDEO_BYTES = 60 * 1024 * 1024; // 60 MB safety limit
+const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB safety limit
 const MAX_DELETED_CACHE = 1000;
 
-const YT_EXTRACTOR_ARGS =
-  process.env.YT_EXTRACTOR_ARGS || 'youtube:player_client=android,ios,mweb';
-const YT_USER_AGENT =
-  process.env.YT_USER_AGENT ||
-  'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36';
-const YT_COOKIES_PATH = process.env.YT_COOKIES_PATH || path.resolve('cookies.txt');
-const MP3_FALLBACK_API_URL = (process.env.MP3_FALLBACK_API_URL || '').trim();
-const TIKTOK_API_URL = process.env.TIKTOK_API_URL || 'https://www.tikwm.com/api/';
+const execFileAsync = promisify(execFile);
+const logger = pino({ level: LOG_LEVEL });
 
-let innertubeInstance = null;
+// In-memory Anti-Delete cache keyed directly by msg.key.id (capped at 1000)
 const messageCache = new Map();
 const groupNameCache = new Map();
-
-const logger = pino({ level: LOG_LEVEL });
 
 let activeSocket = null;
 let isConnected = false;
 let reconnectAttempts = 0;
 let reconnectTimer = null;
 let isShuttingDown = false;
+let isUpdating = false;
 
-// Prevent unexpected rejections/exceptions from crashing the Node process
+// Prevent unexpected rejections/exceptions from crashing the bot process
 process.on('unhandledRejection', (reason) => {
   console.error('[process] Unhandled rejection:', reason);
 });
@@ -69,7 +65,7 @@ process.on('uncaughtException', (err) => {
 });
 
 // ---------------------------------------------------------------------------
-// Express Server (24/7 Uptime for Render / Colab / UptimeRobot)
+// Express Server (24/7 Uptime for Colab / Render / UptimeRobot)
 // ---------------------------------------------------------------------------
 const app = express();
 
@@ -82,6 +78,7 @@ app.get('/health', (_req, res) => {
     ok: true,
     bot: BOT_NAME,
     whatsapp: isConnected ? 'connected' : 'connecting',
+    cachedMessages: messageCache.size,
     uptimeSeconds: Math.floor(process.uptime()),
   });
 });
@@ -132,7 +129,7 @@ function extractText(message) {
 }
 
 /**
- * Extracts contextInfo from whichever message type carries a reply/mention.
+ * Extracts contextInfo from whichever message type carries a reply or mention.
  */
 function extractContextInfo(message) {
   const unwrapped = unwrapMessage(message);
@@ -160,7 +157,7 @@ function formatDuration(totalSeconds) {
 }
 
 /**
- * Formats process uptime into a human-friendly string (e.g., 1d 2h 14m 05s).
+ * Formats process uptime into a readable string (e.g., 1d 2h 14m 05s).
  */
 function formatUptime(uptimeSeconds) {
   const total = Math.max(0, Math.floor(Number(uptimeSeconds) || 0));
@@ -192,7 +189,7 @@ function formatColomboTimestamp(date = new Date()) {
 }
 
 /**
- * Returns formatted Date, Time, and Day parts in Asia/Colombo timezone.
+ * Returns Date, Time, and Day parts in Asia/Colombo timezone.
  */
 function getColomboParts(date = new Date()) {
   const dateStr = new Intl.DateTimeFormat('en-GB', {
@@ -216,18 +213,7 @@ function getColomboParts(date = new Date()) {
 }
 
 /**
- * Keeps downloaded media filenames clean and safe across clients.
- */
-function sanitizeFileName(name) {
-  return (name || 'media')
-    .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 80);
-}
-
-/**
- * Normalizes phone numbers for WhatsApp JID lookup (converts Sri Lankan 07x... -> 947x...).
+ * Normalizes phone numbers for WhatsApp JID lookup (Sri Lankan 07x... -> 947x...).
  */
 function normalizePhoneNumber(rawInput) {
   const digits = String(rawInput || '').replace(/\D/g, '');
@@ -262,6 +248,19 @@ function resolveSenderJid(msg) {
 }
 
 /**
+ * Checks whether a message was sent by the bot owner (fromMe, JID, or v7 LID).
+ */
+function isOwnerMessage(sock, msg) {
+  if (msg.key?.fromMe) return true;
+  const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+  const ownerLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
+  const senderRaw = resolveSenderJid(msg);
+  const senderJid = senderRaw ? jidNormalizedUser(senderRaw) : '';
+  if (!senderJid) return false;
+  return Boolean((ownerJid && senderJid === ownerJid) || (ownerLid && senderJid === ownerLid));
+}
+
+/**
  * Resolves a human-readable group name (cached) or "Private Chat".
  */
 async function getChatLabel(sock, remoteJid) {
@@ -282,15 +281,16 @@ async function getChatLabel(sock, remoteJid) {
 }
 
 /**
- * Downloads a remote image/thumbnail safely into a Buffer.
+ * Downloads a remote media URL safely into a Buffer with size & timeout limits.
  */
-async function fetchBufferWithLimit(url, maxBytes = MAX_AUDIO_BYTES, timeoutMs = 15_000) {
-  if (!url) return null;
+async function fetchMediaWithLimit(url, maxBytes = MAX_VIDEO_BYTES, timeoutMs = 60_000) {
+  if (!url || typeof url !== 'string') return null;
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
     const res = await fetch(parsed.toString(), {
-      headers: { 'User-Agent': YT_USER_AGENT },
+      headers: { 'User-Agent': MOBILE_USER_AGENT },
+      redirect: 'follow',
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return null;
@@ -298,494 +298,168 @@ async function fetchBufferWithLimit(url, maxBytes = MAX_AUDIO_BYTES, timeoutMs =
     if (contentLength > maxBytes) return null;
     const arrayBuffer = await res.arrayBuffer();
     if (arrayBuffer.byteLength === 0 || arrayBuffer.byteLength > maxBytes) return null;
-    return Buffer.from(arrayBuffer);
+    return {
+      buffer: Buffer.from(arrayBuffer),
+      contentType: (res.headers.get('content-type') || '').toLowerCase(),
+    };
   } catch {
     return null;
   }
 }
 
+/**
+ * Safely validates http/https URLs.
+ */
+function isHttpUrl(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------
-// 1. Auto Status Saver (with Quoted Live Status Playback)
+// 1. Self-Update Command (.update — Owner Only)
 // ---------------------------------------------------------------------------
-async function handleStatusBroadcast(sock, msg) {
-  // Ignore statuses posted by the bot owner itself
-  if (msg.key.fromMe) return;
-
-  const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
-  if (!ownerJid) return;
-
-  const ownerLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
-  const rawParticipant = msg.key.participantAlt || msg.key.participant || '';
-  const senderJid = rawParticipant ? jidNormalizedUser(rawParticipant) : '';
-
-  if (senderJid && (senderJid === ownerJid || (ownerLid && senderJid === ownerLid))) {
+async function extractZipArchive(zipPath, destDir) {
+  try {
+    await execFileAsync('unzip', ['-oq', zipPath, '-d', destDir], { timeout: 60_000 });
     return;
-  }
-
-  const content = unwrapMessage(msg.message);
-  if (!content) return;
-
-  const isImage = Boolean(content.imageMessage);
-  const isVideo = Boolean(content.videoMessage);
-
-  // Ignore text statuses, reactions, and protocol notices
-  if (!isImage && !isVideo) return;
-
-  const mediaContent = isImage ? content.imageMessage : content.videoMessage;
-  const senderName = msg.pushName?.trim() || 'Unknown Contact';
-  const senderNumber = formatJidNumber(senderJid);
-
-  const originalCaption = mediaContent?.caption?.trim();
-  const captionLines = [
-    '*Saved Status Update*',
-    `From: ${senderName}`,
-    `Number: ${senderNumber}`,
-  ];
-  if (originalCaption) {
-    captionLines.push('', originalCaption);
-  }
-  const caption = captionLines.join('\n');
-
-  try {
-    const buffer = await downloadMediaMessage(
-      msg,
-      'buffer',
-      {},
-      {
-        logger,
-        reuploadRequest: sock.updateMediaMessage,
-      }
-    );
-
-    if (!buffer || buffer.length === 0) return;
-
-    // Pass { quoted: msg } so WhatsApp renders the native tap-to-play "Status" header
-    if (isImage) {
-      await sock.sendMessage(
-        ownerJid,
-        {
-          image: buffer,
-          caption,
-          mimetype: mediaContent?.mimetype || 'image/jpeg',
-        },
-        { quoted: msg }
-      );
-    } else {
-      await sock.sendMessage(
-        ownerJid,
-        {
-          video: buffer,
-          caption,
-          mimetype: mediaContent?.mimetype || 'video/mp4',
-        },
-        { quoted: msg }
-      );
-    }
-
-    console.log(`[status] Saved ${isImage ? 'image' : 'video'} status from ${senderName} (${senderNumber})`);
-  } catch (err) {
-    console.error(`[status] Failed to save status from ${senderNumber}:`, err?.message || err);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 2. YouTube Song Downloader (.song) with Anti-Bot Bypass + Automatic Fallback
-// ---------------------------------------------------------------------------
-function extractYouTubeId(input) {
-  try {
-    const url = new URL(input.trim());
-    const host = url.hostname.replace(/^www\./, '').toLowerCase();
-
-    if (host === 'youtu.be') {
-      const id = url.pathname.split('/').filter(Boolean)[0];
-      return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
-    }
-
-    if (host === 'youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com') {
-      const vParam = url.searchParams.get('v');
-      if (vParam && /^[a-zA-Z0-9_-]{11}$/.test(vParam)) return vParam;
-
-      const segments = url.pathname.split('/').filter(Boolean);
-      if (segments[0] === 'shorts' || segments[0] === 'embed' || segments[0] === 'live') {
-        const id = segments[1];
-        return id && /^[a-zA-Z0-9_-]{11}$/.test(id) ? id : null;
-      }
-    }
   } catch {
-    return null;
+    // Fall back to Python's stdlib zipfile module (available by default in Colab/Linux)
   }
-  return null;
-}
-
-async function findYouTubeTrack(query) {
-  const videoId = extractYouTubeId(query);
-  if (videoId) {
-    try {
-      const direct = await ytSearch({ videoId });
-      if (direct && direct.url) {
-        return {
-          title: direct.title || 'Unknown Title',
-          url: direct.url,
-          seconds: Number(direct.seconds) || 0,
-          timestamp: direct.timestamp || formatDuration(direct.seconds),
-          author: direct.author?.name || 'YouTube',
-          thumbnail: direct.thumbnail || direct.image || null,
-        };
-      }
-    } catch {
-      // Fall through to text search
-    }
-  }
-
-  const results = await ytSearch(query);
-  const video = results?.videos?.[0];
-  if (!video) return null;
-
-  return {
-    title: video.title || 'Unknown Title',
-    url: video.url,
-    seconds: Number(video.seconds) || 0,
-    timestamp: video.timestamp || formatDuration(video.seconds),
-    author: video.author?.name || 'YouTube',
-    thumbnail: video.thumbnail || video.image || null,
-  };
-}
-
-async function downloadMp3WithYtDlp(videoUrl, tempDir) {
-  const outputTemplate = path.join(tempDir, 'track.%(ext)s');
-  const args = [
-    '--no-playlist',
-    '--no-warnings',
-    '--no-progress',
-    '--geo-bypass',
-    '--extractor-args',
-    YT_EXTRACTOR_ARGS,
-    '--user-agent',
-    YT_USER_AGENT,
-    '--add-header',
-    'Accept-Language:en-US,en;q=0.9',
-  ];
-
-  if (YT_COOKIES_PATH && existsSync(YT_COOKIES_PATH)) {
-    args.push('--cookies', YT_COOKIES_PATH);
-  }
-
-  args.push(
-    '--extract-audio',
-    '--audio-format',
-    'mp3',
-    '--audio-quality',
-    AUDIO_QUALITY,
-    '--max-filesize',
-    '45M',
-    '--output',
-    outputTemplate,
-    '--print',
-    'after_move:filepath',
-    videoUrl
-  );
-
-  const { stdout } = await execFileAsync('yt-dlp', args, {
-    timeout: 120_000,
-    maxBuffer: 4 * 1024 * 1024,
+  await execFileAsync('python3', ['-m', 'zipfile', '-e', zipPath, destDir], {
+    timeout: 60_000,
   });
-
-  const producedPath = stdout
-    .trim()
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .pop();
-
-  if (!producedPath) {
-    throw new Error('yt-dlp finished without returning an output file path.');
-  }
-
-  const buffer = await fs.readFile(producedPath);
-  return {
-    buffer,
-    mimetype: 'audio/mpeg',
-    ext: 'mp3',
-    source: 'yt-dlp',
-  };
 }
 
-async function getInnertubeClient() {
-  if (!innertubeInstance) {
-    innertubeInstance = await Innertube.create({
-      generate_session_locally: true,
-      retrieve_player: true,
-    });
-  }
-  return innertubeInstance;
-}
-
-async function downloadWithInnertube(videoUrl, tempDir) {
-  const videoId = extractYouTubeId(videoUrl);
-  if (!videoId) {
-    throw new Error('Could not extract videoId for youtubei.js fallback.');
-  }
-
-  const yt = await getInnertubeClient();
-  const clients = ['ANDROID', 'IOS', 'TV_EMBEDDED'];
-  let lastError = null;
-
-  for (const client of clients) {
-    const rawPath = path.join(tempDir, `innertube_${client.toLowerCase()}.m4a`);
-    try {
-      const stream = await yt.download(videoId, {
-        type: 'audio',
-        quality: 'best',
-        format: 'mp4',
-        client,
-      });
-
-      const writeStream = createWriteStream(rawPath);
-      let bytesWritten = 0;
-
-      try {
-        for await (const chunk of Utils.streamToIterable(stream)) {
-          bytesWritten += chunk.byteLength || chunk.length || 0;
-          if (bytesWritten > MAX_AUDIO_BYTES) {
-            throw new Error('Audio stream exceeded 45 MB limit.');
-          }
-          if (!writeStream.write(chunk)) {
-            await new Promise((resolve) => writeStream.once('drain', resolve));
-          }
-        }
-      } finally {
-        await new Promise((resolve, reject) => {
-          writeStream.end((err) => (err ? reject(err) : resolve()));
-        });
+async function copyUpdatedFiles(sourceDir, targetDir) {
+  const authBaseName = path.basename(AUTH_DIR);
+  await fs.cp(sourceDir, targetDir, {
+    recursive: true,
+    force: true,
+    filter: (src) => {
+      const rel = path.relative(sourceDir, src);
+      if (!rel) return true;
+      const topSegment = rel.split(path.sep)[0];
+      if (
+        topSegment === 'auth_info' ||
+        topSegment === authBaseName ||
+        topSegment === AUTH_DIR_NAME ||
+        topSegment === 'node_modules' ||
+        topSegment === '.env' ||
+        topSegment === '.git'
+      ) {
+        return false;
       }
-
-      if (bytesWritten === 0) {
-        throw new Error(`Empty audio stream returned by ${client} client.`);
-      }
-
-      const mp3Path = path.join(tempDir, `innertube_${client.toLowerCase()}.mp3`);
-      try {
-        await execFileAsync(
-          'ffmpeg',
-          ['-y', '-i', rawPath, '-vn', '-ab', AUDIO_QUALITY, '-ar', '44100', '-f', 'mp3', mp3Path],
-          { timeout: 90_000 }
-        );
-        const mp3Buffer = await fs.readFile(mp3Path);
-        return {
-          buffer: mp3Buffer,
-          mimetype: 'audio/mpeg',
-          ext: 'mp3',
-          source: `youtubei.js (${client})`,
-        };
-      } catch (ffmpegErr) {
-        console.warn('[song] ffmpeg conversion failed, sending raw m4a:', ffmpegErr?.message || ffmpegErr);
-        const rawBuffer = await fs.readFile(rawPath);
-        return {
-          buffer: rawBuffer,
-          mimetype: 'audio/mp4',
-          ext: 'm4a',
-          source: `youtubei.js (${client}, m4a)`,
-        };
-      }
-    } catch (err) {
-      lastError = err;
-      console.warn(`[song] youtubei.js ${client} client failed:`, err?.message || err);
-    }
-  }
-
-  throw lastError || new Error('All youtubei.js fallback clients failed.');
+      return true;
+    },
+  });
 }
 
-async function downloadWithFallbackApi(videoUrl) {
-  if (!MP3_FALLBACK_API_URL) {
-    throw new Error('MP3_FALLBACK_API_URL is not configured.');
-  }
-
-  const endpoint = new URL(MP3_FALLBACK_API_URL);
-  if (endpoint.protocol !== 'https:' && endpoint.protocol !== 'http:') {
-    throw new Error('Invalid MP3_FALLBACK_API_URL protocol.');
-  }
-
-  let data = null;
-
-  try {
-    const postRes = await fetch(endpoint.toString(), {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': YT_USER_AGENT,
-      },
-      body: JSON.stringify({
-        url: videoUrl,
-        downloadMode: 'audio',
-        audioFormat: 'mp3',
-      }),
-      signal: AbortSignal.timeout(25_000),
-    });
-    if (postRes.ok) {
-      data = await postRes.json();
-    }
-  } catch {
-    // Fall through to GET request
-  }
-
-  if (!data) {
-    const getUrl = new URL(endpoint.toString());
-    getUrl.searchParams.set('url', videoUrl);
-    const getRes = await fetch(getUrl.toString(), {
-      headers: { Accept: 'application/json', 'User-Agent': YT_USER_AGENT },
-      signal: AbortSignal.timeout(25_000),
-    });
-    if (!getRes.ok) {
-      throw new Error(`Fallback API responded with HTTP ${getRes.status}`);
-    }
-    data = await getRes.json();
-  }
-
-  const downloadLink =
-    data?.url || data?.downloadUrl || data?.download_url || data?.link || data?.mp3;
-
-  if (typeof downloadLink !== 'string') {
-    throw new Error('Fallback API did not return a downloadable MP3 link.');
-  }
-
-  const buffer = await fetchBufferWithLimit(downloadLink, MAX_AUDIO_BYTES, 45_000);
-  if (!buffer) {
-    throw new Error('Failed to fetch MP3 bytes from fallback API.');
-  }
-
-  return {
-    buffer,
-    mimetype: 'audio/mpeg',
-    ext: 'mp3',
-    source: 'fallback-api',
-  };
-}
-
-async function downloadSongAudio(videoUrl, tempDir) {
-  try {
-    return await downloadMp3WithYtDlp(videoUrl, tempDir);
-  } catch (ytDlpErr) {
-    const message = ytDlpErr?.stderr || ytDlpErr?.message || String(ytDlpErr);
-    const isBotCheck = /sign in to confirm|not a bot|403|bot/i.test(message);
-    console.warn(
-      `[song] yt-dlp failed${isBotCheck ? ' (bot check / IP block detected)' : ''}: ${String(
-        message
-      ).slice(0, 260)}`
-    );
-    console.log('[song] Switching to automatic fallback (youtubei.js)...');
-  }
-
-  try {
-    return await downloadWithInnertube(videoUrl, tempDir);
-  } catch (innertubeErr) {
-    console.warn('[song] youtubei.js fallback failed:', innertubeErr?.message || innertubeErr);
-  }
-
-  if (MP3_FALLBACK_API_URL) {
-    console.log('[song] Switching to MP3_FALLBACK_API_URL...');
-    return await downloadWithFallbackApi(videoUrl);
-  }
-
-  throw new Error(
-    'All download methods failed. Add a cookies.txt file (YT_COOKIES_PATH) or set MP3_FALLBACK_API_URL.'
-  );
-}
-
-async function handleSongCommand(sock, msg, query) {
+async function handleUpdateCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
-  if (!query) {
+
+  if (!isOwnerMessage(sock, msg)) {
     await sock.sendMessage(
       chatJid,
-      {
-        text: `Please provide a song name or YouTube URL.\nExample: ${COMMAND_PREFIX}song blinding lights`,
-      },
+      { text: 'Only the bot owner can run the update command.' },
       { quoted: msg }
     );
     return;
   }
 
-  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
-
-  let tempDir = null;
-  try {
-    const track = await findYouTubeTrack(query);
-    if (!track) {
-      await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
-      await sock.sendMessage(
-        chatJid,
-        { text: `No YouTube results found for "${query}".` },
-        { quoted: msg }
-      );
-      return;
-    }
-
-    if (track.seconds > MAX_SONG_SECONDS) {
-      await sock.sendMessage(chatJid, { react: { text: '⚠️', key: msg.key } }).catch(() => {});
-      await sock.sendMessage(
-        chatJid,
-        {
-          text: `"${track.title}" is ${track.timestamp}, which exceeds the ${Math.round(
-            MAX_SONG_SECONDS / 60
-          )}-minute limit.`,
-        },
-        { quoted: msg }
-      );
-      return;
-    }
-
-    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'wa-song-'));
-    const [audioResult, thumbnail] = await Promise.all([
-      downloadSongAudio(track.url, tempDir),
-      fetchBufferWithLimit(track.thumbnail, 8 * 1024 * 1024, 8000),
-    ]);
-
-    console.log(`[song] Downloaded "${track.title}" via ${audioResult.source}`);
-
-    const caption = [
-      `*${track.title}*`,
-      `Channel: ${track.author}`,
-      `Duration: ${track.timestamp}`,
-      `Link: ${track.url}`,
-    ].join('\n');
-
-    if (thumbnail) {
-      await sock.sendMessage(chatJid, { image: thumbnail, caption }, { quoted: msg });
-    } else {
-      await sock.sendMessage(chatJid, { text: caption }, { quoted: msg });
-    }
-
+  if (isUpdating) {
     await sock.sendMessage(
       chatJid,
-      {
-        audio: audioResult.buffer,
-        mimetype: audioResult.mimetype,
-        fileName: `${sanitizeFileName(track.title)}.${audioResult.ext}`,
-        ptt: false,
-        contextInfo: {
-          externalAdReply: {
-            title: track.title.slice(0, 64),
-            body: `${track.author} • ${track.timestamp}`.slice(0, 64),
-            mediaType: 2,
-            thumbnail: thumbnail || undefined,
-            sourceUrl: track.url,
-          },
-        },
-      },
+      { text: 'An update is already in progress. Please wait...' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  isUpdating = true;
+  let tempDir = null;
+
+  try {
+    await sock.sendMessage(
+      chatJid,
+      { text: '🔄 Updating bot from GitHub (`new-dagaya/Bunny`)...' },
       { quoted: msg }
     );
 
-    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-update-'));
+    const zipPath = path.join(tempDir, 'main.zip');
+    const extractDir = path.join(tempDir, 'extracted');
+    await fs.mkdir(extractDir, { recursive: true });
+
+    const res = await fetch(GITHUB_UPDATE_ZIP_URL, {
+      headers: { 'User-Agent': MOBILE_USER_AGENT },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(60_000),
+    });
+
+    if (!res.ok) {
+      throw new Error(`GitHub download failed (HTTP ${res.status}).`);
+    }
+
+    const zipBytes = Buffer.from(await res.arrayBuffer());
+    if (zipBytes.length === 0) {
+      throw new Error('Downloaded update archive was empty.');
+    }
+
+    await fs.writeFile(zipPath, zipBytes);
+    await extractZipArchive(zipPath, extractDir);
+
+    const extractedEntries = await fs.readdir(extractDir);
+    const repoRootName =
+      extractedEntries.find((entry) => entry === 'Bunny-main') || extractedEntries[0];
+
+    if (!repoRootName) {
+      throw new Error('Extracted archive did not contain repository files.');
+    }
+
+    const botSubDir = path.join(extractDir, repoRootName, 'bot');
+    const sourceDir = existsSync(botSubDir)
+      ? botSubDir
+      : path.join(extractDir, repoRootName);
+
+    // Copy updated files into cwd while strictly preserving auth_info / .env / node_modules
+    await copyUpdatedFiles(sourceDir, process.cwd());
+
+    console.log(`[update] Copied files from ${sourceDir} into ${process.cwd()}`);
+
+    await execFileAsync('npm', ['install', '--legacy-peer-deps'], {
+      cwd: process.cwd(),
+      timeout: 180_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+
+    await sock.sendMessage(
+      chatJid,
+      { text: '✅ Update complete! Restarting bot now...' },
+      { quoted: msg }
+    );
+
+    console.log('[update] Update complete. Exiting for automatic restart...');
+    setTimeout(() => {
+      try {
+        activeSocket?.end?.(undefined);
+      } catch {
+        // Ignore close errors
+      }
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 2000).unref();
+    }, 800);
   } catch (err) {
-    console.error('[song] Failed to process request:', err?.message || err);
-    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    isUpdating = false;
+    console.error('[update] Failed:', err?.message || err);
     await sock
       .sendMessage(
         chatJid,
-        {
-          text: 'Could not download that song right now (YouTube may be rate-limiting this server). Try again shortly or configure cookies.txt / MP3_FALLBACK_API_URL.',
-        },
+        { text: `❌ Update failed: ${err?.message || 'Unknown error'}` },
         { quoted: msg }
       )
       .catch(() => {});
@@ -797,7 +471,278 @@ async function handleSongCommand(sock, msg, query) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. TikTok Video Downloader (.tiktok / .tt) — No Watermark HD MP4
+// 2. Facebook Video Downloader (.fb)
+// ---------------------------------------------------------------------------
+function extractFacebookVideoUrl(payload) {
+  const candidates = [];
+  const data = payload?.data ?? payload;
+
+  if (Array.isArray(data)) {
+    for (const item of data) {
+      if (typeof item === 'string' && isHttpUrl(item)) {
+        candidates.push({ url: item, score: 1 });
+      } else if (item && typeof item === 'object') {
+        const u = item.url || item.download || item.link;
+        if (isHttpUrl(u)) {
+          const resLabel = String(item.resolution || item.quality || '').toLowerCase();
+          const score = /hd|1080|720/.test(resLabel) ? 3 : 2;
+          candidates.push({ url: u, score });
+        }
+      }
+    }
+  } else if (data && typeof data === 'object') {
+    for (const [key, score] of [
+      ['hd', 4],
+      ['hd_url', 4],
+      ['url', 3],
+      ['sd', 2],
+      ['sd_url', 2],
+      ['download', 2],
+      ['video', 2],
+    ]) {
+      const u = data[key];
+      if (isHttpUrl(u)) {
+        candidates.push({ url: u, score });
+      }
+    }
+    if (Array.isArray(data.url)) {
+      for (const item of data.url) {
+        if (isHttpUrl(item?.url)) candidates.push({ url: item.url, score: 3 });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return candidates[0]?.url || null;
+}
+
+async function handleFacebookCommand(sock, msg, rawUrl) {
+  const chatJid = msg.key.remoteJid;
+  const trimmedUrl = (rawUrl || '').trim();
+
+  if (!trimmedUrl || !/(facebook\.com|fb\.watch|fb\.gg)/i.test(trimmedUrl)) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: `Please provide a valid public Facebook video or reel URL.\nExample: ${COMMAND_PREFIX}fb https://www.facebook.com/...`,
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+
+  const apiEndpoints = [
+    `https://api.siputzx.my.id/api/d/fb?url=${encodeURIComponent(trimmedUrl)}`,
+    `https://api.agatz.xyz/api/facebook?url=${encodeURIComponent(trimmedUrl)}`,
+  ];
+
+  let videoUrl = null;
+  let title = '';
+  let lastError = null;
+
+  for (const endpoint of apiEndpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const found = extractFacebookVideoUrl(json);
+      if (found) {
+        videoUrl = found;
+        title = String(json?.data?.title || json?.title || '').trim();
+        break;
+      }
+      throw new Error('No downloadable MP4 URL found in API response.');
+    } catch (err) {
+      lastError = err;
+      console.warn(`[fb] API failed (${endpoint.split('?')[0]}):`, err?.message || err);
+    }
+  }
+
+  try {
+    if (!videoUrl) {
+      throw lastError || new Error('All Facebook downloader APIs failed.');
+    }
+
+    const media = await fetchMediaWithLimit(videoUrl, MAX_VIDEO_BYTES, 60_000);
+    if (!media) {
+      throw new Error('Failed to fetch MP4 bytes from Facebook CDN (empty or > 60 MB).');
+    }
+
+    await sock.sendMessage(
+      chatJid,
+      {
+        video: media.buffer,
+        mimetype: 'video/mp4',
+        caption: title || 'Facebook Video',
+      },
+      { quoted: msg }
+    );
+
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[fb] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        {
+          text: 'Could not download that Facebook video. Make sure the link is public and try again.',
+        },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Instagram Video / Reels Downloader (.ig / .insta)
+// ---------------------------------------------------------------------------
+function extractInstagramItems(payload) {
+  const data = payload?.data ?? payload;
+  const rawList = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.result)
+      ? data.result
+      : Array.isArray(data?.url)
+        ? data.url
+        : data && typeof data === 'object'
+          ? [data]
+          : [];
+
+  const items = [];
+  const seen = new Set();
+
+  for (const entry of rawList) {
+    let url = null;
+    let hintType = '';
+
+    if (typeof entry === 'string') {
+      url = entry;
+    } else if (entry && typeof entry === 'object') {
+      url = entry.url || entry.download_url || entry.video_url || entry.image_url || entry.link;
+      hintType = String(entry.type || '').toLowerCase();
+    }
+
+    if (isHttpUrl(url) && !seen.has(url)) {
+      seen.add(url);
+      items.push({ url, hintType });
+    }
+  }
+
+  return items;
+}
+
+async function handleInstagramCommand(sock, msg, rawUrl) {
+  const chatJid = msg.key.remoteJid;
+  const trimmedUrl = (rawUrl || '').trim();
+
+  if (!trimmedUrl || !/(instagram\.com|instagr\.am)/i.test(trimmedUrl)) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: `Please provide a valid Instagram post or reel URL.\nExample: ${COMMAND_PREFIX}ig https://www.instagram.com/reel/...`,
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+
+  const apiEndpoints = [
+    `https://api.siputzx.my.id/api/d/igdl?url=${encodeURIComponent(trimmedUrl)}`,
+    `https://api.agatz.xyz/api/instagram?url=${encodeURIComponent(trimmedUrl)}`,
+  ];
+
+  let items = [];
+  let lastError = null;
+
+  for (const endpoint of apiEndpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const found = extractInstagramItems(json);
+      if (found.length > 0) {
+        items = found;
+        break;
+      }
+      throw new Error('No downloadable media found in API response.');
+    } catch (err) {
+      lastError = err;
+      console.warn(`[ig] API failed (${endpoint.split('?')[0]}):`, err?.message || err);
+    }
+  }
+
+  try {
+    if (items.length === 0) {
+      throw lastError || new Error('All Instagram downloader APIs failed.');
+    }
+
+    let sentCount = 0;
+    for (const item of items.slice(0, 5)) {
+      const media = await fetchMediaWithLimit(item.url, MAX_VIDEO_BYTES, 60_000);
+      if (!media) continue;
+
+      const isVideo =
+        media.contentType.includes('video') ||
+        item.hintType.includes('video') ||
+        /\.mp4(\?|$)/i.test(item.url);
+
+      if (isVideo) {
+        await sock.sendMessage(
+          chatJid,
+          {
+            video: media.buffer,
+            mimetype: 'video/mp4',
+            caption: sentCount === 0 ? 'Instagram Video' : undefined,
+          },
+          { quoted: msg }
+        );
+      } else {
+        await sock.sendMessage(
+          chatJid,
+          {
+            image: media.buffer,
+            mimetype: media.contentType.startsWith('image/') ? media.contentType : 'image/jpeg',
+            caption: sentCount === 0 ? 'Instagram Post' : undefined,
+          },
+          { quoted: msg }
+        );
+      }
+      sentCount += 1;
+    }
+
+    if (sentCount === 0) {
+      throw new Error('Failed to download media bytes from Instagram.');
+    }
+
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[ig] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        {
+          text: 'Could not download that Instagram post/reel. Make sure it is public and try again.',
+        },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 4. TikTok Video Downloader (.tiktok / .tt) — No Watermark HD MP4
 // ---------------------------------------------------------------------------
 async function handleTikTokCommand(sock, msg, rawUrl) {
   const chatJid = msg.key.remoteJid;
@@ -822,16 +767,10 @@ async function handleTikTokCommand(sock, msg, rawUrl) {
     apiUrl.searchParams.set('hd', '1');
 
     const res = await fetch(apiUrl.toString(), {
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': YT_USER_AGENT,
-      },
+      headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
       signal: AbortSignal.timeout(25_000),
     });
-
-    if (!res.ok) {
-      throw new Error(`TikTok API returned HTTP ${res.status}`);
-    }
+    if (!res.ok) throw new Error(`TikTok API returned HTTP ${res.status}`);
 
     const payload = await res.json();
     const data = payload?.data;
@@ -847,22 +786,21 @@ async function handleTikTokCommand(sock, msg, rawUrl) {
       videoLink = `https://www.tikwm.com${videoLink}`;
     }
 
-    const videoBuffer = await fetchBufferWithLimit(videoLink, MAX_VIDEO_BYTES, 60_000);
-    if (!videoBuffer) {
+    const media = await fetchMediaWithLimit(videoLink, MAX_VIDEO_BYTES, 60_000);
+    if (!media) {
       throw new Error('Failed to download TikTok MP4 (empty or exceeds 60 MB limit).');
     }
 
     const title = data.title?.trim() || 'TikTok Video';
     const authorName = data.author?.nickname || data.author?.unique_id || 'Unknown';
     const duration = data.duration ? formatDuration(data.duration) : null;
-
     const captionLines = [`*${title}*`, `Author: ${authorName}`];
     if (duration) captionLines.push(`Duration: ${duration}`);
 
     await sock.sendMessage(
       chatJid,
       {
-        video: videoBuffer,
+        video: media.buffer,
         mimetype: 'video/mp4',
         caption: captionLines.join('\n'),
       },
@@ -871,7 +809,7 @@ async function handleTikTokCommand(sock, msg, rawUrl) {
 
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
   } catch (err) {
-    console.error('[tiktok] Failed to download video:', err?.message || err);
+    console.error('[tiktok] Failed:', err?.message || err);
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
@@ -886,7 +824,82 @@ async function handleTikTokCommand(sock, msg, rawUrl) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Friend Profile Picture Downloader (.dp / .pp)
+// 5. Auto Status Saver (with Quoted Live Status Playback)
+// ---------------------------------------------------------------------------
+async function handleStatusBroadcast(sock, msg) {
+  if (msg.key.fromMe) return;
+
+  const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+  if (!ownerJid) return;
+
+  const ownerLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
+  const rawParticipant = msg.key.participantAlt || msg.key.participant || '';
+  const senderJid = rawParticipant ? jidNormalizedUser(rawParticipant) : '';
+
+  if (senderJid && (senderJid === ownerJid || (ownerLid && senderJid === ownerLid))) {
+    return;
+  }
+
+  const content = unwrapMessage(msg.message);
+  if (!content) return;
+
+  const isImage = Boolean(content.imageMessage);
+  const isVideo = Boolean(content.videoMessage);
+  if (!isImage && !isVideo) return;
+
+  const mediaContent = isImage ? content.imageMessage : content.videoMessage;
+  const senderName = msg.pushName?.trim() || 'Unknown Contact';
+  const senderNumber = formatJidNumber(senderJid);
+  const originalCaption = mediaContent?.caption?.trim();
+
+  const captionLines = [
+    '*Saved Status Update*',
+    `From: ${senderName}`,
+    `Number: ${senderNumber}`,
+  ];
+  if (originalCaption) captionLines.push('', originalCaption);
+  const caption = captionLines.join('\n');
+
+  try {
+    const buffer = await downloadMediaMessage(
+      msg,
+      'buffer',
+      {},
+      { logger, reuploadRequest: sock.updateMediaMessage }
+    );
+    if (!buffer || buffer.length === 0) return;
+
+    // Pass { quoted: msg } so tapping the native "Status" header plays the live status
+    if (isImage) {
+      await sock.sendMessage(
+        ownerJid,
+        {
+          image: buffer,
+          caption,
+          mimetype: mediaContent?.mimetype || 'image/jpeg',
+        },
+        { quoted: msg }
+      );
+    } else {
+      await sock.sendMessage(
+        ownerJid,
+        {
+          video: buffer,
+          caption,
+          mimetype: mediaContent?.mimetype || 'video/mp4',
+        },
+        { quoted: msg }
+      );
+    }
+
+    console.log(`[status] Saved ${isImage ? 'image' : 'video'} status from ${senderName} (${senderNumber})`);
+  } catch (err) {
+    console.error(`[status] Failed from ${senderNumber}:`, err?.message || err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Friend Profile Picture Downloader (.dp / .pp)
 // ---------------------------------------------------------------------------
 async function handleProfilePicCommand(sock, msg, rawArgs) {
   const chatJid = msg.key.remoteJid;
@@ -895,24 +908,19 @@ async function handleProfilePicCommand(sock, msg, rawArgs) {
   let targetJid = '';
   let displayLabel = '';
 
-  // Priority 1: Mentioned user
   if (contextInfo?.mentionedJid?.length) {
     targetJid = jidNormalizedUser(contextInfo.mentionedJid[0]);
     displayLabel = formatJidNumber(targetJid);
-  }
-  // Priority 2: Replied-to user
-  else if (contextInfo?.participant && !rawArgs.trim()) {
+  } else if (contextInfo?.participant && !rawArgs.trim()) {
     targetJid = jidNormalizedUser(contextInfo.participant);
     displayLabel = formatJidNumber(targetJid);
-  }
-  // Priority 3: Phone number argument (normalizes 07x... -> 947x...)
-  else if (rawArgs.trim()) {
+  } else if (rawArgs.trim()) {
     const normalized = normalizePhoneNumber(rawArgs);
     if (!normalized || normalized.length < 9 || normalized.length > 15) {
       await sock.sendMessage(
         chatJid,
         {
-          text: `Please provide a valid phone number, reply to a user, or mention them.\nExample: ${COMMAND_PREFIX}dp 0771234567 or ${COMMAND_PREFIX}pp 94771234567`,
+          text: `Please provide a valid phone number, reply to a user, or mention them.\nExample: ${COMMAND_PREFIX}dp 0771234567`,
         },
         { quoted: msg }
       );
@@ -920,9 +928,7 @@ async function handleProfilePicCommand(sock, msg, rawArgs) {
     }
     targetJid = `${normalized}@s.whatsapp.net`;
     displayLabel = `+${normalized}`;
-  }
-  // Priority 4: Fallback usage help
-  else {
+  } else {
     await sock.sendMessage(
       chatJid,
       {
@@ -937,33 +943,30 @@ async function handleProfilePicCommand(sock, msg, rawArgs) {
 
   try {
     const ppUrl = await sock.profilePictureUrl(targetJid, 'image');
-    if (!ppUrl) {
-      throw new Error('No profile picture URL returned.');
-    }
+    if (!ppUrl) throw new Error('No profile picture URL returned.');
 
-    const buffer = await fetchBufferWithLimit(ppUrl, 10 * 1024 * 1024, 10_000);
-    if (buffer) {
-      await sock.sendMessage(chatJid, { image: buffer, caption: displayLabel }, { quoted: msg });
-    } else {
-      await sock.sendMessage(chatJid, { image: { url: ppUrl }, caption: displayLabel }, { quoted: msg });
-    }
+    const media = await fetchMediaWithLimit(ppUrl, MAX_IMAGE_BYTES, 10_000);
+    await sock.sendMessage(
+      chatJid,
+      { image: media ? media.buffer : { url: ppUrl }, caption: displayLabel },
+      { quoted: msg }
+    );
 
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
   } catch (err) {
-    const errMsg = String(err?.message || err);
-    const isHiddenOrMissing =
+    const isHidden =
       err?.data === 404 ||
       err?.data === 401 ||
       err?.output?.statusCode === 404 ||
       err?.output?.statusCode === 401 ||
-      /not-authorized|item-not-found|404|401|no profile/i.test(errMsg);
+      /not-authorized|item-not-found|404|401|no profile/i.test(String(err?.message || err));
 
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
         chatJid,
         {
-          text: isHiddenOrMissing
+          text: isHidden
             ? `No profile picture found for ${displayLabel} (it may be hidden by privacy settings or not set).`
             : `Could not fetch the profile picture for ${displayLabel}. Please try again later.`,
         },
@@ -974,7 +977,7 @@ async function handleProfilePicCommand(sock, msg, rawArgs) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Full Image DP Setter without Cropping (.fulldp / .setdp)
+// 7. Full Image DP Setter without Cropping (.fulldp / .setdp) — Baileys v7+
 // ---------------------------------------------------------------------------
 async function createSquareBlurDp(inputBuffer, size = 640) {
   const source = await Jimp.read(inputBuffer);
@@ -983,17 +986,20 @@ async function createSquareBlurDp(inputBuffer, size = 640) {
   const offsetX = Math.round((size - fg.bitmap.width) / 2);
   const offsetY = Math.round((size - fg.bitmap.height) / 2);
   bg.composite(fg, offsetX, offsetY);
-  return await bg.quality(90).getBufferAsync(Jimp.MIME_JPEG);
+  const jpegBuffer = await bg.quality(90).getBufferAsync(Jimp.MIME_JPEG);
+  if (!Buffer.isBuffer(jpegBuffer) || jpegBuffer.length < 4) {
+    throw new Error('Failed to generate valid 640x640 JPEG buffer.');
+  }
+  return jpegBuffer;
 }
 
 async function handleFullDpCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
-  const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
-  if (!ownerJid) return;
+  if (!sock.user?.id) return;
 
+  const ownerJid = jidNormalizedUser(sock.user.id);
   const contextInfo = extractContextInfo(msg.message);
-  const quotedRaw = contextInfo?.quotedMessage;
-  const quotedUnwrapped = unwrapMessage(quotedRaw);
+  const quotedUnwrapped = unwrapMessage(contextInfo?.quotedMessage);
 
   if (!quotedUnwrapped?.imageMessage) {
     await sock.sendMessage(
@@ -1010,7 +1016,7 @@ async function handleFullDpCommand(sock, msg) {
 
   try {
     const quotedKey = {
-      remoteJid: chatJid,
+      remoteJid: contextInfo.remoteJid || chatJid,
       id: contextInfo.stanzaId,
       participant: contextInfo.participant || undefined,
     };
@@ -1019,33 +1025,30 @@ async function handleFullDpCommand(sock, msg) {
       { key: quotedKey, message: quotedUnwrapped },
       'buffer',
       {},
-      {
-        logger,
-        reuploadRequest: sock.updateMediaMessage,
-      }
+      { logger, reuploadRequest: sock.updateMediaMessage }
     );
 
     if (!imageBuffer || imageBuffer.length === 0) {
       throw new Error('Downloaded image buffer is empty.');
     }
 
-    const processedBuffer = await createSquareBlurDp(imageBuffer, 640);
-    await sock.updateProfilePicture(ownerJid, processedBuffer);
+    const jpegBuffer = await createSquareBlurDp(imageBuffer, 640);
+    await sock.updateProfilePicture(ownerJid, jpegBuffer);
 
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
     await sock.sendMessage(
       chatJid,
-      { text: 'Profile picture updated with the full uncropped image.' },
+      { text: 'Profile picture updated with the full uncropped 640x640 image.' },
       { quoted: msg }
     );
-    console.log('[fulldp] Owner profile picture updated successfully.');
+    console.log(`[fulldp] Updated profile picture for ${ownerJid}`);
   } catch (err) {
-    console.error('[fulldp] Failed to set profile picture:', err?.message || err);
+    console.error('[fulldp] Failed:', err?.message || err);
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
         chatJid,
-        { text: 'Could not update your profile picture right now. Please try another image.' },
+        { text: 'Could not update your profile picture right now. Please try another JPG/PNG image.' },
         { quoted: msg }
       )
       .catch(() => {});
@@ -1053,13 +1056,12 @@ async function handleFullDpCommand(sock, msg) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Round Video Note Converter (.vdo)
+// 8. Round Video Note Converter (.vdo)
 // ---------------------------------------------------------------------------
 async function handleVideoNoteCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   const contextInfo = extractContextInfo(msg.message);
-  const quotedRaw = contextInfo?.quotedMessage;
-  const quotedUnwrapped = unwrapMessage(quotedRaw);
+  const quotedUnwrapped = unwrapMessage(contextInfo?.quotedMessage);
 
   if (!quotedUnwrapped?.videoMessage) {
     await sock.sendMessage(
@@ -1076,7 +1078,7 @@ async function handleVideoNoteCommand(sock, msg) {
 
   try {
     const quotedKey = {
-      remoteJid: chatJid,
+      remoteJid: contextInfo.remoteJid || chatJid,
       id: contextInfo.stanzaId,
       participant: contextInfo.participant || undefined,
     };
@@ -1085,10 +1087,7 @@ async function handleVideoNoteCommand(sock, msg) {
       { key: quotedKey, message: quotedUnwrapped },
       'buffer',
       {},
-      {
-        logger,
-        reuploadRequest: sock.updateMediaMessage,
-      }
+      { logger, reuploadRequest: sock.updateMediaMessage }
     );
 
     if (!videoBuffer || videoBuffer.length === 0) {
@@ -1101,10 +1100,7 @@ async function handleVideoNoteCommand(sock, msg) {
         video: videoBuffer,
         ptv: true,
         mimetype: quotedUnwrapped.videoMessage.mimetype || 'video/mp4',
-        contextInfo: {
-          isForwarded: false,
-          forwardingScore: 0,
-        },
+        contextInfo: { isForwarded: false, forwardingScore: 0 },
       },
       { quoted: msg }
     );
@@ -1112,7 +1108,7 @@ async function handleVideoNoteCommand(sock, msg) {
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
     console.log('[vdo] Converted video to circular Video Note (ptv).');
   } catch (err) {
-    console.error('[vdo] Failed to convert video note:', err?.message || err);
+    console.error('[vdo] Failed:', err?.message || err);
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
@@ -1125,16 +1121,12 @@ async function handleVideoNoteCommand(sock, msg) {
 }
 
 // ---------------------------------------------------------------------------
-// 7. Anti-Delete Message Saver (1000-entry FIFO Map cache)
+// 9. Anti-Delete Message Saver (Map keyed by msg.key.id, capped at 1000)
+//    Listens to BOTH messages.upsert (protocolMessage) & messages.update
 // ---------------------------------------------------------------------------
-function buildCacheKey(remoteJid, id) {
-  return `${remoteJid}:${id}`;
-}
-
 function cacheIncomingMessage(msg) {
   if (!msg?.key?.id || !msg?.key?.remoteJid) return;
-  const remoteJid = msg.key.remoteJid;
-  if (remoteJid === 'status@broadcast' || msg.key.fromMe) return;
+  if (msg.key.fromMe || msg.key.remoteJid === 'status@broadcast') return;
 
   const unwrapped = unwrapMessage(msg.message);
   if (!unwrapped || unwrapped.protocolMessage || unwrapped.reactionMessage) return;
@@ -1158,14 +1150,14 @@ function cacheIncomingMessage(msg) {
   const text = extractText(unwrapped);
   if (!text && !mediaType) return;
 
-  const key = buildCacheKey(remoteJid, msg.key.id);
-  if (messageCache.has(key)) {
-    messageCache.delete(key);
+  const id = msg.key.id;
+  if (messageCache.has(id)) {
+    messageCache.delete(id);
   }
-  messageCache.set(key, {
-    key: msg.key,
+
+  messageCache.set(id, {
     rawMsg: msg,
-    remoteJid,
+    remoteJid: msg.key.remoteJid,
     senderJid: resolveSenderJid(msg),
     senderName: msg.pushName?.trim() || 'Unknown Contact',
     text,
@@ -1175,30 +1167,24 @@ function cacheIncomingMessage(msg) {
     cachedAt: Date.now(),
   });
 
-  // Auto-cleanup oldest entries once cache exceeds 1000 messages
+  // Auto-evict oldest entries once cache exceeds 1000 messages
   while (messageCache.size > MAX_DELETED_CACHE) {
-    const oldestKey = messageCache.keys().next().value;
-    messageCache.delete(oldestKey);
+    messageCache.delete(messageCache.keys().next().value);
   }
 }
 
-async function handleRevokedMessage(sock, msg, protocolMsg) {
-  if (msg.key.fromMe) return;
+async function recoverDeletedMessage(sock, targetKey) {
+  if (!targetKey?.id || targetKey.fromMe) return;
+  if (targetKey.remoteJid === 'status@broadcast') return;
 
   const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
   if (!ownerJid) return;
 
-  const revokedKey = protocolMsg?.key;
-  if (!revokedKey?.id || revokedKey.fromMe) return;
-
-  const targetRemoteJid = revokedKey.remoteJid || msg.key.remoteJid;
-  if (!targetRemoteJid || targetRemoteJid === 'status@broadcast') return;
-
-  const cacheKey = buildCacheKey(targetRemoteJid, revokedKey.id);
-  const cached = messageCache.get(cacheKey);
+  const cached = messageCache.get(targetKey.id);
   if (!cached) return;
 
-  messageCache.delete(cacheKey);
+  // Delete immediately to deduplicate across messages.upsert & messages.update
+  messageCache.delete(targetKey.id);
 
   const ownerLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
   const senderNormalized = cached.senderJid ? jidNormalizedUser(cached.senderJid) : '';
@@ -1209,7 +1195,7 @@ async function handleRevokedMessage(sock, msg, protocolMsg) {
     return;
   }
 
-  const chatLabel = await getChatLabel(sock, targetRemoteJid);
+  const chatLabel = await getChatLabel(sock, cached.remoteJid || targetKey.remoteJid);
   const deletedAt = formatColomboTimestamp(new Date());
   const senderNumber = formatJidNumber(cached.senderJid);
 
@@ -1226,25 +1212,20 @@ async function handleRevokedMessage(sock, msg, protocolMsg) {
         cached.rawMsg,
         'buffer',
         {},
-        {
-          logger,
-          reuploadRequest: sock.updateMediaMessage,
-        }
+        { logger, reuploadRequest: sock.updateMediaMessage }
       );
 
       if (buffer && buffer.length > 0) {
         if (cached.mediaType === 'image') {
-          const caption = cached.text ? `${header}\n\n${cached.text}` : header;
           await sock.sendMessage(ownerJid, {
             image: buffer,
-            caption,
+            caption: cached.text ? `${header}\n\n${cached.text}` : header,
             mimetype: cached.mimetype || 'image/jpeg',
           });
         } else if (cached.mediaType === 'video') {
-          const caption = cached.text ? `${header}\n\n${cached.text}` : header;
           await sock.sendMessage(ownerJid, {
             video: buffer,
-            caption,
+            caption: cached.text ? `${header}\n\n${cached.text}` : header,
             mimetype: cached.mimetype || 'video/mp4',
           });
         } else if (cached.mediaType === 'audio') {
@@ -1271,54 +1252,53 @@ async function handleRevokedMessage(sock, msg, protocolMsg) {
       : `${header}\n\n[Deleted ${cached.mediaType || 'message'} could not be downloaded]`;
 
     await sock.sendMessage(ownerJid, { text: body });
-    console.log(`[anti-delete] Recovered text message from ${cached.senderName} in ${chatLabel}`);
+    console.log(`[anti-delete] Recovered text from ${cached.senderName} in ${chatLabel}`);
   } catch (err) {
-    console.error('[anti-delete] Failed to recover deleted message:', err?.message || err);
-    const notice = cached.text
-      ? `${header}\n\n${cached.text}`
-      : `${header}\n\n[Deleted ${cached.mediaType || 'media'} could not be downloaded from WhatsApp]`;
-    await sock.sendMessage(ownerJid, { text: notice }).catch(() => {});
+    console.error('[anti-delete] Failed:', err?.message || err);
+    await sock
+      .sendMessage(ownerJid, {
+        text: cached.text
+          ? `${header}\n\n${cached.text}`
+          : `${header}\n\n[Deleted ${cached.mediaType || 'media'} could not be downloaded]`,
+      })
+      .catch(() => {});
   }
 }
 
 // ---------------------------------------------------------------------------
-// 8. Auto View-Once Saver
+// 10. Auto View-Once Saver (Inspects raw msg.message BEFORE unwrapping)
 // ---------------------------------------------------------------------------
-function extractViewOnceContent(rawMessage) {
-  let current = rawMessage;
-  let foundWrapper = false;
+function detectRawViewOnce(rawMessage) {
+  if (!rawMessage || typeof rawMessage !== 'object') return null;
 
-  for (let i = 0; i < 4 && current; i += 1) {
-    if (current.ephemeralMessage?.message) {
-      current = current.ephemeralMessage.message;
-    } else if (current.viewOnceMessage?.message) {
-      foundWrapper = true;
-      current = current.viewOnceMessage.message;
-    } else if (current.viewOnceMessageV2?.message) {
-      foundWrapper = true;
-      current = current.viewOnceMessageV2.message;
-    } else if (current.viewOnceMessageV2Extension?.message) {
-      foundWrapper = true;
-      current = current.viewOnceMessageV2Extension.message;
-    } else {
-      break;
+  // Check top-level ephemeral wrapper if present
+  const container = rawMessage.ephemeralMessage?.message || rawMessage;
+
+  // Direct View-Once wrappers
+  const wrappedInner =
+    container.viewOnceMessage?.message ||
+    container.viewOnceMessageV2?.message ||
+    container.viewOnceMessageV2Extension?.message ||
+    null;
+
+  if (wrappedInner) {
+    if (wrappedInner.imageMessage) {
+      return { type: 'image', mediaContent: wrappedInner.imageMessage, message: wrappedInner };
+    }
+    if (wrappedInner.videoMessage) {
+      return { type: 'video', mediaContent: wrappedInner.videoMessage, message: wrappedInner };
     }
   }
 
-  if (!current) return null;
+  // Direct boolean viewOnce flag on imageMessage / videoMessage
+  if (container.imageMessage?.viewOnce === true) {
+    return { type: 'image', mediaContent: container.imageMessage, message: container };
+  }
+  if (container.videoMessage?.viewOnce === true) {
+    return { type: 'video', mediaContent: container.videoMessage, message: container };
+  }
 
-  const isImage = Boolean(current.imageMessage);
-  const isVideo = Boolean(current.videoMessage);
-  if (!isImage && !isVideo) return null;
-
-  const mediaContent = isImage ? current.imageMessage : current.videoMessage;
-  if (!foundWrapper && !mediaContent?.viewOnce) return null;
-
-  return {
-    type: isImage ? 'image' : 'video',
-    mediaContent,
-    innerMessage: current,
-  };
+  return null;
 }
 
 async function handleViewOnceMessage(sock, msg) {
@@ -1329,71 +1309,61 @@ async function handleViewOnceMessage(sock, msg) {
   const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
   if (!ownerJid) return;
 
-  const viewOnce = extractViewOnceContent(msg.message);
-  if (!viewOnce) return;
+  const detected = detectRawViewOnce(msg.message);
+  if (!detected) return;
 
-  const senderJid = resolveSenderJid(msg);
   const senderName = msg.pushName?.trim() || 'Unknown Contact';
-  const senderNumber = formatJidNumber(senderJid);
+  const senderNumber = formatJidNumber(resolveSenderJid(msg));
   const chatLabel = await getChatLabel(sock, remoteJid);
-  const originalCaption = viewOnce.mediaContent?.caption?.trim();
+  const originalCaption = detected.mediaContent?.caption?.trim();
 
   const captionLines = [
     '*Saved View-Once Media*',
     `From: ${senderName} (${senderNumber})`,
     `Chat: ${chatLabel}`,
   ];
-  if (originalCaption) {
-    captionLines.push('', originalCaption);
-  }
-  const caption = captionLines.join('\n');
+  if (originalCaption) captionLines.push('', originalCaption);
 
   try {
     const buffer = await downloadMediaMessage(
-      { key: msg.key, message: viewOnce.innerMessage },
+      { key: msg.key, message: detected.message },
       'buffer',
       {},
-      {
-        logger,
-        reuploadRequest: sock.updateMediaMessage,
-      }
+      { logger, reuploadRequest: sock.updateMediaMessage }
     );
-
     if (!buffer || buffer.length === 0) return;
 
-    if (viewOnce.type === 'image') {
+    if (detected.type === 'image') {
       await sock.sendMessage(ownerJid, {
         image: buffer,
-        caption,
-        mimetype: viewOnce.mediaContent?.mimetype || 'image/jpeg',
+        caption: captionLines.join('\n'),
+        mimetype: detected.mediaContent?.mimetype || 'image/jpeg',
         viewOnce: false,
       });
     } else {
       await sock.sendMessage(ownerJid, {
         video: buffer,
-        caption,
-        mimetype: viewOnce.mediaContent?.mimetype || 'video/mp4',
+        caption: captionLines.join('\n'),
+        mimetype: detected.mediaContent?.mimetype || 'video/mp4',
         viewOnce: false,
       });
     }
 
-    console.log(`[view-once] Saved ${viewOnce.type} from ${senderName} (${senderNumber}) in ${chatLabel}`);
+    console.log(`[view-once] Saved ${detected.type} from ${senderName} (${senderNumber}) in ${chatLabel}`);
   } catch (err) {
-    console.error(`[view-once] Failed to save ${viewOnce.type} from ${senderNumber}:`, err?.message || err);
+    console.error(`[view-once] Failed from ${senderNumber}:`, err?.message || err);
   }
 }
 
 // ---------------------------------------------------------------------------
-// 9. Ping Command (.ping)
+// 11. Ping Command (.ping)
 // ---------------------------------------------------------------------------
 async function handlePingCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   const start = Date.now();
   const sent = await sock.sendMessage(chatJid, { text: 'Pinging...' }, { quoted: msg });
   const latency = Date.now() - start;
-  const uptime = formatUptime(process.uptime());
-  const reply = `Pong! ⚡ ${latency}ms\nUptime: ${uptime}`;
-
+  const reply = `Pong! ⚡ ${latency}ms\nUptime: ${formatUptime(process.uptime())}`;
   try {
     await sock.sendMessage(chatJid, { text: reply, edit: sent.key });
   } catch {
@@ -1402,19 +1372,18 @@ async function handlePingCommand(sock, msg) {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Stylish Text-Only Custom Menu (.menu / .sm)
+// 12. Stylish Text-Only Custom Menu (.menu / .sm)
 // ---------------------------------------------------------------------------
 async function handleMenuCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   const { dateStr, timeStr, dayStr } = getColomboParts(new Date());
   const usedMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
   const totalMb = (os.totalmem() / 1024 / 1024).toFixed(0);
-  const uptime = formatUptime(process.uptime());
   const p = COMMAND_PREFIX;
 
   const menuText = [
     `╔══════════════════════════╗`,
-    `║     ${BOT_NAME.toUpperCase()}         ║`,
+    `║       BUNNY WA BOT       ║`,
     `╚══════════════════════════╝`,
     ``,
     `┌─〔 Bot Information 〕`,
@@ -1422,17 +1391,19 @@ async function handleMenuCommand(sock, msg) {
     `│ • Time   : ${timeStr}`,
     `│ • Day    : ${dayStr}`,
     `│ • RAM    : ${usedMb} MB / ${totalMb} MB`,
-    `│ • Uptime : ${uptime}`,
+    `│ • Uptime : ${formatUptime(process.uptime())}`,
     `│ • Prefix : ${p}`,
     `└──────────────────────────`,
     ``,
     `┌─〔 General 〕`,
     `│ • ${p}menu / ${p}sm`,
     `│ • ${p}ping`,
+    `│ • ${p}update (owner only)`,
     `└──────────────────────────`,
     ``,
     `┌─〔 Media & Downloads 〕`,
-    `│ • ${p}song <name or YouTube URL>`,
+    `│ • ${p}fb <Facebook URL>`,
+    `│ • ${p}ig / ${p}insta <Instagram URL>`,
     `│ • ${p}tiktok / ${p}tt <TikTok URL>`,
     `│ • ${p}vdo (reply to a video)`,
     `└──────────────────────────`,
@@ -1444,7 +1415,7 @@ async function handleMenuCommand(sock, msg) {
     ``,
     `┌─〔 Active Background Savers 〕`,
     `│ • Auto Status Saver (tap-to-play)`,
-    `│ • Anti-Delete Recovery (1000 cache)`,
+    `│ • Anti-Delete (1000 cache)`,
     `│ • Auto View-Once Saver`,
     `└──────────────────────────`,
   ].join('\n');
@@ -1453,7 +1424,7 @@ async function handleMenuCommand(sock, msg) {
 }
 
 // ---------------------------------------------------------------------------
-// WhatsApp Connection (Baileys v7 — Pairing Code or Terminal QR)
+// WhatsApp Connection (Baileys v7+ — Pairing Code or Terminal QR)
 // ---------------------------------------------------------------------------
 function scheduleReconnect() {
   if (isShuttingDown || reconnectTimer) return;
@@ -1476,8 +1447,7 @@ async function startBot() {
 
   let version;
   try {
-    const latest = await fetchLatestBaileysVersion();
-    version = latest.version;
+    version = (await fetchLatestBaileysVersion()).version;
   } catch {
     console.warn('[wa] Could not fetch latest WA Web version; using bundled default.');
   }
@@ -1490,7 +1460,7 @@ async function startBot() {
     markOnlineOnConnect: false,
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,
-    getMessage: async () => undefined,
+    getMessage: async (key) => messageCache.get(key?.id)?.rawMsg?.message || undefined,
   });
 
   activeSocket = sock;
@@ -1547,7 +1517,24 @@ async function startBot() {
     }
   });
 
-  // Handle incoming messages, statuses, view-once media, revocations & commands
+  // Anti-Delete listener #1: messages.update (messageStubType === 68 or message === null)
+  sock.ev.on('messages.update', async (updates) => {
+    if (!Array.isArray(updates)) return;
+    for (const item of updates) {
+      try {
+        const key = item?.key;
+        const update = item?.update;
+        if (!key?.id || key.fromMe) continue;
+        if (update?.messageStubType === 68 || update?.message === null) {
+          await recoverDeletedMessage(sock, key);
+        }
+      } catch (err) {
+        console.error('[anti-delete] messages.update error:', err?.message || err);
+      }
+    }
+  });
+
+  // Main listener: statuses, view-once, revocations (protocolMessage), cache & commands
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (type !== 'notify' || !Array.isArray(messages)) return;
 
@@ -1557,27 +1544,29 @@ async function startBot() {
       try {
         const remoteJid = msg.key.remoteJid;
 
-        // 1. Auto Status Saver (with quoted native Status playback)
+        // 1. Auto Status Saver (with { quoted: msg } live tap-to-play)
         if (remoteJid === 'status@broadcast') {
           await handleStatusBroadcast(sock, msg);
           continue;
         }
 
-        // 2. Anti-Delete: detect message revocations (protocolMessage.type === 0 / REVOKE)
+        // 2. Anti-Delete listener #2: protocolMessage type === 0 / REVOKE
         const protocolMsg =
           msg.message.protocolMessage || unwrapMessage(msg.message)?.protocolMessage;
-        if (protocolMsg && protocolMsg.type === 0) {
-          await handleRevokedMessage(sock, msg, protocolMsg);
+        if (protocolMsg && (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE')) {
+          if (!msg.key.fromMe) {
+            await recoverDeletedMessage(sock, protocolMsg.key || msg.key);
+          }
           continue;
         }
 
-        // 3. Auto View-Once Saver (downloads immediately on arrival)
+        // 3. Auto View-Once Saver (inspects raw msg.message BEFORE unwrapping)
         await handleViewOnceMessage(sock, msg);
 
-        // 4. Cache recent messages in memory (max 1000) for Anti-Delete recovery
+        // 4. Cache incoming non-self messages for Anti-Delete (keyed by msg.key.id, max 1000)
         cacheIncomingMessage(msg);
 
-        // 5. Command Router
+        // 5. Commands
         const text = extractText(unwrapMessage(msg.message));
         if (!text || !text.startsWith(COMMAND_PREFIX)) continue;
 
@@ -1594,8 +1583,15 @@ async function startBot() {
           case 'ping':
             await handlePingCommand(sock, msg);
             break;
-          case 'song':
-            await handleSongCommand(sock, msg, args);
+          case 'update':
+            await handleUpdateCommand(sock, msg);
+            break;
+          case 'fb':
+            await handleFacebookCommand(sock, msg, args);
+            break;
+          case 'ig':
+          case 'insta':
+            await handleInstagramCommand(sock, msg, args);
             break;
           case 'tiktok':
           case 'tt':
@@ -1622,7 +1618,7 @@ async function startBot() {
   });
 }
 
-// Graceful shutdown for Render / Docker / Colab restarts
+// Graceful shutdown for Colab / Docker / Render restarts
 function shutdown(signal) {
   if (isShuttingDown) return;
   isShuttingDown = true;
@@ -1634,11 +1630,9 @@ function shutdown(signal) {
   try {
     activeSocket?.end?.(undefined);
   } catch {
-    // Ignore close errors during shutdown
+    // Ignore close errors
   }
-  server.close(() => {
-    process.exit(0);
-  });
+  server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 5000).unref();
 }
 

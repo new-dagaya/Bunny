@@ -9,7 +9,9 @@ interface SimulatorViewProps {
 type ScenarioId =
   | 'menu'
   | 'ping'
-  | 'song-fallback'
+  | 'update'
+  | 'fb'
+  | 'ig'
   | 'tiktok'
   | 'dp-lookup'
   | 'fulldp'
@@ -33,7 +35,6 @@ export function SimulatorView({ config }: SimulatorViewProps) {
   const [selected, setSelected] = useState<ScenarioId>('menu');
 
   const prefix = config.commandPrefix.trim() || '.';
-  const songCmd = config.songCommand.trim().toLowerCase() || 'song';
   const cleanedPhone = config.pairingPhoneHint.replace(/\D/g, '') || '15551234567';
 
   function getScenario(id: ScenarioId): ScenarioResult {
@@ -42,46 +43,66 @@ export function SimulatorView({ config }: SimulatorViewProps) {
         return {
           title: 'Stylish Text-Only Menu',
           trigger: `${prefix}menu or ${prefix}sm`,
-          action: 'Sends a clean Unicode-bordered text menu (no thumbnail or externalAdReply) with Asia/Colombo date/time/day, RAM, uptime, and categorized commands.',
+          action: 'Sends a decorative Unicode-bordered menu (no thumbnail image) with Asia/Colombo date/time/day, RAM, uptime, and all commands + background savers.',
           logs: [`[menu] Sent text-only command menu for ${config.botName}`],
           outputLabel: 'WhatsApp Message Preview',
-          outputBody: `╔══════════════════════════╗\n║     ${config.botName.toUpperCase()}         ║\n╚══════════════════════════╝\n\n┌─〔 Bot Information 〕\n│ • Date   : 29 Dec 2026\n│ • Time   : 09:32:10 PM\n│ • Day    : Tuesday\n│ • RAM    : 94.2 MB / 512 MB\n│ • Uptime : 2h 14m 08s\n│ • Prefix : ${prefix}\n└──────────────────────────\n\n${prefix}menu / ${prefix}sm · ${prefix}ping · ${prefix}${songCmd} · ${prefix}tiktok · ${prefix}dp · ${prefix}fulldp · ${prefix}vdo`,
+          outputBody: `╔══════════════════════════╗\n║       BUNNY WA BOT       ║\n╚══════════════════════════╝\n\nGeneral: ${prefix}menu · ${prefix}sm · ${prefix}ping · ${prefix}update\nMedia: ${prefix}fb · ${prefix}ig · ${prefix}insta · ${prefix}tiktok · ${prefix}tt · ${prefix}vdo\nProfile: ${prefix}dp · ${prefix}pp · ${prefix}fulldp · ${prefix}setdp\nSavers: Auto Status Saver · Anti-Delete · Auto View-Once`,
         };
       case 'ping':
         return {
           title: 'Latency Check (.ping)',
           trigger: `${prefix}ping`,
-          action: 'Measures real round-trip latency in milliseconds by sending a message and editing it with Pong! ⚡ <latency>ms and uptime.',
-          logs: [`[ping] Measured round-trip latency: 142ms`],
+          action: 'Measures round-trip latency in ms and edits the message with Pong! ⚡ <latency>ms and bot uptime.',
+          logs: [`[ping] Measured round-trip latency: 128ms`],
           outputLabel: 'WhatsApp Reply',
-          outputBody: `Pong! ⚡ 142ms\nUptime: 2h 14m 08s`,
+          outputBody: `Pong! ⚡ 128ms\nUptime: 2h 14m 08s`,
         };
-      case 'song-fallback':
+      case 'update':
         return {
-          title: 'YouTube Song Downloader',
-          trigger: `${prefix}${songCmd} blinding lights`,
-          action: config.enableSongDownloader
-            ? 'Runs yt-dlp with android,ios,mweb + mobile User-Agent, then falls back automatically to youtubei.js (ANDROID -> IOS -> TV_EMBEDDED) and optional MP3_FALLBACK_API_URL.'
-            : 'Song downloader is currently disabled in Configure.',
-          logs: config.enableSongDownloader
-            ? [
-                `[song] yt-dlp failed (bot check): Sign in to confirm you're not a bot`,
-                `[song] Switching to automatic fallback (youtubei.js)...`,
-                `[song] Downloaded track via youtubei.js (ANDROID) -> MP3 (${config.audioQuality})`,
-                `[wa] Sent thumbnail preview + audio/mpeg`,
-              ]
-            : ['[messages] Song downloader disabled.'],
-          outputLabel: 'Reply Summary',
-          outputBody: 'Message 1: Thumbnail JPEG + track metadata\nMessage 2: MP3 audio attachment',
+          title: 'Owner-Only GitHub Self-Update',
+          trigger: `${prefix}update (from owner)`,
+          action: 'Downloads new-dagaya/Bunny main.zip into a temp dir, extracts Bunny-main/bot/, copies over cwd (preserving auth_info), runs npm install --legacy-peer-deps, and exits with code 0 so the wrapper restarts it.',
+          logs: [
+            `[update] Downloading https://github.com/new-dagaya/Bunny/archive/refs/heads/main.zip`,
+            `[update] Extracted Bunny-main/bot/ (skipped auth_info, .env, node_modules)`,
+            `[update] npm install --legacy-peer-deps succeeded`,
+            `[update] Update complete. Exiting for automatic restart...`,
+          ],
+          outputLabel: 'WhatsApp Replies',
+          outputBody: `1) 🔄 Updating bot from GitHub (\`new-dagaya/Bunny\`)...\n2) ✅ Update complete! Restarting bot now...`,
+        };
+      case 'fb':
+        return {
+          title: 'Facebook Video/Reel Downloader',
+          trigger: `${prefix}fb https://www.facebook.com/...`,
+          action: 'Tries api.siputzx.my.id first and falls back to api.agatz.xyz, prioritizing HD MP4 links.',
+          logs: [
+            `[fb] Requesting api.siputzx.my.id/api/d/fb...`,
+            `[fb] Downloaded HD MP4 buffer`,
+            `[wa] Sent video/mp4 to chat`,
+          ],
+          outputLabel: 'Fallback API Chain',
+          outputBody: '1. api.siputzx.my.id/api/d/fb\n2. api.agatz.xyz/api/facebook',
+        };
+      case 'ig':
+        return {
+          title: 'Instagram Reels/Post Downloader',
+          trigger: `${prefix}ig or ${prefix}insta https://www.instagram.com/reel/...`,
+          action: 'Tries api.siputzx.my.id/api/d/igdl with fallback to api.agatz.xyz/api/instagram, detecting video vs image per item.',
+          logs: [
+            `[ig] Requesting api.siputzx.my.id/api/d/igdl...`,
+            `[ig] Sending MP4 reel to chat`,
+          ],
+          outputLabel: 'Fallback API Chain',
+          outputBody: '1. api.siputzx.my.id/api/d/igdl\n2. api.agatz.xyz/api/instagram',
         };
       case 'tiktok':
         return {
           title: 'TikTok No-Watermark Downloader',
           trigger: `${prefix}tiktok https://vt.tiktok.com/...`,
-          action: 'Fetches HD watermark-free MP4 via tikwm.com API and sends the video with title, author, and duration.',
+          action: 'Fetches HD watermark-free MP4 via tikwm.com API and sends it with title, author, and duration.',
           logs: [
-            `[tiktok] Requesting https://www.tikwm.com/api/?url=...&hd=1`,
-            `[tiktok] Downloaded HD MP4 buffer (6.4 MB)`,
+            `[tiktok] Requesting tikwm.com/api/?url=...&hd=1`,
             `[wa] Sent video/mp4 without watermark`,
           ],
           outputLabel: 'WhatsApp Caption',
@@ -91,60 +112,53 @@ export function SimulatorView({ config }: SimulatorViewProps) {
         return {
           title: 'Friend DP Lookup',
           trigger: `${prefix}dp 0771234567 (or reply / @mention)`,
-          action: 'Normalizes local Sri Lankan numbers (077... -> 9477...), fetches full-res profile picture via sock.profilePictureUrl(jid, "image"), and handles privacy-hidden DPs gracefully.',
+          action: 'Normalizes Sri Lankan local numbers (077... -> 9477...), fetches full-res profile picture via sock.profilePictureUrl(jid, "image"), and handles privacy-hidden DPs gracefully.',
           logs: [
             `[dp] Normalized 0771234567 -> 94771234567@s.whatsapp.net`,
-            `[dp] Fetched high-resolution DP URL`,
             `[wa] Sent image with caption "+94771234567"`,
           ],
           outputLabel: 'Privacy Fallback',
-          outputBody: 'Replies cleanly when WhatsApp returns 401/404 or item-not-found.',
+          outputBody: 'Replies cleanly if WhatsApp returns 401/404 or item-not-found.',
         };
       case 'fulldp':
         return {
-          title: 'Full Uncropped DP Setter',
+          title: 'Full Uncropped DP Setter (Baileys v7+)',
           trigger: `${prefix}fulldp (replying to an image)`,
-          action: 'Uses jimp v0.22.12 to place the uncropped image centered on a 640×640 blurred, darkened square copy of itself, then updates ownerJid DP.',
+          action: 'Creates a 640×640 blurred background via jimp v0.22.12, composites the uncropped image centered on top, exports JPEG buffer, and updates jidNormalizedUser(sock.user.id).',
           logs: [
-            `[fulldp] Downloaded quoted image buffer`,
-            `[fulldp] Generated 640x640 blur-padded square JPEG via jimp`,
-            `[fulldp] Owner profile picture updated successfully.`,
+            `[fulldp] Generated 640x640 JPEG via jimp`,
+            `[fulldp] Updated profile picture for 94771234567@s.whatsapp.net`,
           ],
-          outputLabel: 'Reply',
-          outputBody: 'Profile picture updated with the full uncropped image.',
+          outputLabel: 'WhatsApp Reply',
+          outputBody: 'Profile picture updated with the full uncropped 640x640 image.',
         };
       case 'vdo':
         return {
           title: 'Round Video Note Converter',
           trigger: `${prefix}vdo (replying to a video)`,
-          action: 'Downloads the replied video and sends it back as a circular WhatsApp Video Note (ptv: true) with isForwarded: false.',
-          logs: [
-            `[vdo] Downloaded quoted video buffer`,
-            `[vdo] Converted video to circular Video Note (ptv).`,
-          ],
+          action: 'Sends replied video as a circular WhatsApp Video Note (ptv: true) with isForwarded: false.',
+          logs: [`[vdo] Converted video to circular Video Note (ptv).`],
           outputLabel: 'Payload Flags',
           outputBody: `{ video: videoBuffer, ptv: true, mimetype: 'video/mp4', contextInfo: { isForwarded: false, forwardingScore: 0 } }`,
         };
       case 'anti-delete':
         return {
           title: 'Anti-Delete Message Recovery',
-          trigger: 'protocolMessage (type === 0 / REVOKE)',
-          action: 'Finds the original message in the 1000-entry FIFO Map cache and forwards text or media to ownerJid with Asia/Colombo timestamp.',
+          trigger: 'messages.upsert (type === 0) OR messages.update (stub 68 / message === null)',
+          action: 'Looks up the message by msg.key.id in the 1000-entry FIFO Map cache, deduplicates alerts, and forwards recovered text/media to ownerJid with Asia/Colombo timestamp.',
           logs: [
-            `[anti-delete] Revoke received for chat 1203630...@g.us`,
-            `[anti-delete] Recovered text message from Nimal Perera in Friends Group`,
+            `[anti-delete] Triggered via messages.update (messageStubType === 68)`,
+            `[anti-delete] Recovered text from Nimal Perera in Friends Group`,
           ],
           outputLabel: 'Forwarded Alert Header',
-          outputBody: `*Deleted Message Detected*\nFrom: Nimal Perera (+94771234567)\nChat: Friends Group\nDeleted At: 29 Dec 2026, 09:15:42 pm\n\nSee you at 6pm!`,
+          outputBody: `*Deleted Message Detected*\nFrom: Nimal Perera (+94771234567)\nChat: Friends Group\nDeleted At: 29 Dec 2026, 09:42:10 pm\n\nSee you at 6pm!`,
         };
       case 'view-once':
         return {
           title: 'Auto View-Once Saver',
-          trigger: 'viewOnceMessageV2 (imageMessage)',
-          action: 'Detects all View-Once wrappers/flags from other users, downloads media immediately, and forwards as normal viewable media.',
-          logs: [
-            `[view-once] Saved image from Kavindi (+94711234567) in Private Chat`,
-          ],
+          trigger: 'Raw msg.message (checked BEFORE unwrapping)',
+          action: 'Checks viewOnceMessage, viewOnceMessageV2, viewOnceMessageV2Extension, and imageMessage/videoMessage.viewOnce === true on incoming non-self messages.',
+          logs: [`[view-once] Saved image from Kavindi (+94711234567) in Private Chat`],
           outputLabel: 'Forwarded Caption',
           outputBody: `*Saved View-Once Media*\nFrom: Kavindi (+94711234567)\nChat: Private Chat`,
         };
@@ -152,10 +166,8 @@ export function SimulatorView({ config }: SimulatorViewProps) {
         return {
           title: 'Direct Status Play (Quoted)',
           trigger: 'remoteJid: status@broadcast',
-          action: 'Forwards downloaded status image/video to ownerJid with { quoted: msg } so tapping the native Status header plays the live status directly.',
-          logs: [
-            `[status] Saved image status from Alex Silva (+94779876543) with { quoted: msg }`,
-          ],
+          action: 'Forwards downloaded status image/video to ownerJid with { quoted: msg } so tapping the native Status header plays the live status.',
+          logs: [`[status] Saved image status from Alex Silva (+94779876543)`],
           outputLabel: 'Forwarded Preview',
           outputBody: `[Quoted Status • Alex Silva — Tap to open live status]\n\n*${config.statusCaptionHeader}*\nFrom: Alex Silva\nNumber: +94779876543`,
         };
@@ -163,7 +175,7 @@ export function SimulatorView({ config }: SimulatorViewProps) {
         return {
           title: 'Pairing Code Login',
           trigger: `PHONE_NUMBER=${cleanedPhone}`,
-          action: 'Calls sock.requestPairingCode() and saves credentials into auth_info.',
+          action: 'Calls sock.requestPairingCode() and persists credentials inside auth_info.',
           logs: [
             `[http] ${config.botName} uptime server listening on port ${config.port}`,
             `[auth] Pairing Code for +${cleanedPhone}: K8M2-P4XQ`,
@@ -176,7 +188,7 @@ export function SimulatorView({ config }: SimulatorViewProps) {
         return {
           title: 'UptimeRobot HTTP Ping',
           trigger: `GET http://0.0.0.0:${config.port}/`,
-          action: 'Returns HTTP 200 immediately so Render/Cloud stays awake.',
+          action: 'Returns HTTP 200 immediately so cloud containers stay awake.',
           logs: [`GET / -> 200 OK ("${config.healthMessage}")`],
           outputLabel: 'Response',
           outputBody: `HTTP 200: ${config.healthMessage}`,
@@ -187,7 +199,9 @@ export function SimulatorView({ config }: SimulatorViewProps) {
   const scenarios: { id: ScenarioId; label: string }[] = [
     { id: 'menu', label: `${prefix}menu` },
     { id: 'ping', label: `${prefix}ping` },
-    { id: 'song-fallback', label: `${prefix}${songCmd}` },
+    { id: 'update', label: `${prefix}update` },
+    { id: 'fb', label: `${prefix}fb` },
+    { id: 'ig', label: `${prefix}ig` },
     { id: 'tiktok', label: `${prefix}tiktok` },
     { id: 'dp-lookup', label: `${prefix}dp` },
     { id: 'fulldp', label: `${prefix}fulldp` },
@@ -208,7 +222,7 @@ export function SimulatorView({ config }: SimulatorViewProps) {
           Behavior Walkthrough
         </h2>
         <p className="text-sm text-slate-600 mt-1">
-          Preview all 10 features, command responses, background savers, and container logs.
+          Preview commands, fallback API chains, fixed background savers, and container logs.
         </p>
       </div>
 
