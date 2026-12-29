@@ -6,7 +6,19 @@ interface SimulatorViewProps {
   config: BotConfig;
 }
 
-type ScenarioId = 'pairing' | 'qr' | 'song-query' | 'song-url' | 'status-image' | 'status-text' | 'status-self' | 'uptime';
+type ScenarioId =
+  | 'menu'
+  | 'ping'
+  | 'song-fallback'
+  | 'tiktok'
+  | 'dp-lookup'
+  | 'fulldp'
+  | 'vdo'
+  | 'anti-delete'
+  | 'view-once'
+  | 'status-image'
+  | 'pairing'
+  | 'uptime';
 
 interface ScenarioResult {
   title: string;
@@ -18,8 +30,7 @@ interface ScenarioResult {
 }
 
 export function SimulatorView({ config }: SimulatorViewProps) {
-  const [selected, setSelected] = useState<ScenarioId>('song-query');
-  const [customSongInput, setCustomSongInput] = useState('blinding lights the weeknd');
+  const [selected, setSelected] = useState<ScenarioId>('menu');
 
   const prefix = config.commandPrefix.trim() || '.';
   const songCmd = config.songCommand.trim().toLowerCase() || 'song';
@@ -27,147 +38,165 @@ export function SimulatorView({ config }: SimulatorViewProps) {
 
   function getScenario(id: ScenarioId): ScenarioResult {
     switch (id) {
+      case 'menu':
+        return {
+          title: 'Stylish Text-Only Menu',
+          trigger: `${prefix}menu or ${prefix}sm`,
+          action: 'Sends a clean Unicode-bordered text menu (no thumbnail or externalAdReply) with Asia/Colombo date/time/day, RAM, uptime, and categorized commands.',
+          logs: [`[menu] Sent text-only command menu for ${config.botName}`],
+          outputLabel: 'WhatsApp Message Preview',
+          outputBody: `╔══════════════════════════╗\n║     ${config.botName.toUpperCase()}         ║\n╚══════════════════════════╝\n\n┌─〔 Bot Information 〕\n│ • Date   : 29 Dec 2026\n│ • Time   : 09:32:10 PM\n│ • Day    : Tuesday\n│ • RAM    : 94.2 MB / 512 MB\n│ • Uptime : 2h 14m 08s\n│ • Prefix : ${prefix}\n└──────────────────────────\n\n${prefix}menu / ${prefix}sm · ${prefix}ping · ${prefix}${songCmd} · ${prefix}tiktok · ${prefix}dp · ${prefix}fulldp · ${prefix}vdo`,
+        };
+      case 'ping':
+        return {
+          title: 'Latency Check (.ping)',
+          trigger: `${prefix}ping`,
+          action: 'Measures real round-trip latency in milliseconds by sending a message and editing it with Pong! ⚡ <latency>ms and uptime.',
+          logs: [`[ping] Measured round-trip latency: 142ms`],
+          outputLabel: 'WhatsApp Reply',
+          outputBody: `Pong! ⚡ 142ms\nUptime: 2h 14m 08s`,
+        };
+      case 'song-fallback':
+        return {
+          title: 'YouTube Song Downloader',
+          trigger: `${prefix}${songCmd} blinding lights`,
+          action: config.enableSongDownloader
+            ? 'Runs yt-dlp with android,ios,mweb + mobile User-Agent, then falls back automatically to youtubei.js (ANDROID -> IOS -> TV_EMBEDDED) and optional MP3_FALLBACK_API_URL.'
+            : 'Song downloader is currently disabled in Configure.',
+          logs: config.enableSongDownloader
+            ? [
+                `[song] yt-dlp failed (bot check): Sign in to confirm you're not a bot`,
+                `[song] Switching to automatic fallback (youtubei.js)...`,
+                `[song] Downloaded track via youtubei.js (ANDROID) -> MP3 (${config.audioQuality})`,
+                `[wa] Sent thumbnail preview + audio/mpeg`,
+              ]
+            : ['[messages] Song downloader disabled.'],
+          outputLabel: 'Reply Summary',
+          outputBody: 'Message 1: Thumbnail JPEG + track metadata\nMessage 2: MP3 audio attachment',
+        };
+      case 'tiktok':
+        return {
+          title: 'TikTok No-Watermark Downloader',
+          trigger: `${prefix}tiktok https://vt.tiktok.com/...`,
+          action: 'Fetches HD watermark-free MP4 via tikwm.com API and sends the video with title, author, and duration.',
+          logs: [
+            `[tiktok] Requesting https://www.tikwm.com/api/?url=...&hd=1`,
+            `[tiktok] Downloaded HD MP4 buffer (6.4 MB)`,
+            `[wa] Sent video/mp4 without watermark`,
+          ],
+          outputLabel: 'WhatsApp Caption',
+          outputBody: `*Sunset Drive*\nAuthor: Creator Name\nDuration: 0:24`,
+        };
+      case 'dp-lookup':
+        return {
+          title: 'Friend DP Lookup',
+          trigger: `${prefix}dp 0771234567 (or reply / @mention)`,
+          action: 'Normalizes local Sri Lankan numbers (077... -> 9477...), fetches full-res profile picture via sock.profilePictureUrl(jid, "image"), and handles privacy-hidden DPs gracefully.',
+          logs: [
+            `[dp] Normalized 0771234567 -> 94771234567@s.whatsapp.net`,
+            `[dp] Fetched high-resolution DP URL`,
+            `[wa] Sent image with caption "+94771234567"`,
+          ],
+          outputLabel: 'Privacy Fallback',
+          outputBody: 'Replies cleanly when WhatsApp returns 401/404 or item-not-found.',
+        };
+      case 'fulldp':
+        return {
+          title: 'Full Uncropped DP Setter',
+          trigger: `${prefix}fulldp (replying to an image)`,
+          action: 'Uses jimp v0.22.12 to place the uncropped image centered on a 640×640 blurred, darkened square copy of itself, then updates ownerJid DP.',
+          logs: [
+            `[fulldp] Downloaded quoted image buffer`,
+            `[fulldp] Generated 640x640 blur-padded square JPEG via jimp`,
+            `[fulldp] Owner profile picture updated successfully.`,
+          ],
+          outputLabel: 'Reply',
+          outputBody: 'Profile picture updated with the full uncropped image.',
+        };
+      case 'vdo':
+        return {
+          title: 'Round Video Note Converter',
+          trigger: `${prefix}vdo (replying to a video)`,
+          action: 'Downloads the replied video and sends it back as a circular WhatsApp Video Note (ptv: true) with isForwarded: false.',
+          logs: [
+            `[vdo] Downloaded quoted video buffer`,
+            `[vdo] Converted video to circular Video Note (ptv).`,
+          ],
+          outputLabel: 'Payload Flags',
+          outputBody: `{ video: videoBuffer, ptv: true, mimetype: 'video/mp4', contextInfo: { isForwarded: false, forwardingScore: 0 } }`,
+        };
+      case 'anti-delete':
+        return {
+          title: 'Anti-Delete Message Recovery',
+          trigger: 'protocolMessage (type === 0 / REVOKE)',
+          action: 'Finds the original message in the 1000-entry FIFO Map cache and forwards text or media to ownerJid with Asia/Colombo timestamp.',
+          logs: [
+            `[anti-delete] Revoke received for chat 1203630...@g.us`,
+            `[anti-delete] Recovered text message from Nimal Perera in Friends Group`,
+          ],
+          outputLabel: 'Forwarded Alert Header',
+          outputBody: `*Deleted Message Detected*\nFrom: Nimal Perera (+94771234567)\nChat: Friends Group\nDeleted At: 29 Dec 2026, 09:15:42 pm\n\nSee you at 6pm!`,
+        };
+      case 'view-once':
+        return {
+          title: 'Auto View-Once Saver',
+          trigger: 'viewOnceMessageV2 (imageMessage)',
+          action: 'Detects all View-Once wrappers/flags from other users, downloads media immediately, and forwards as normal viewable media.',
+          logs: [
+            `[view-once] Saved image from Kavindi (+94711234567) in Private Chat`,
+          ],
+          outputLabel: 'Forwarded Caption',
+          outputBody: `*Saved View-Once Media*\nFrom: Kavindi (+94711234567)\nChat: Private Chat`,
+        };
+      case 'status-image':
+        return {
+          title: 'Direct Status Play (Quoted)',
+          trigger: 'remoteJid: status@broadcast',
+          action: 'Forwards downloaded status image/video to ownerJid with { quoted: msg } so tapping the native Status header plays the live status directly.',
+          logs: [
+            `[status] Saved image status from Alex Silva (+94779876543) with { quoted: msg }`,
+          ],
+          outputLabel: 'Forwarded Preview',
+          outputBody: `[Quoted Status • Alex Silva — Tap to open live status]\n\n*${config.statusCaptionHeader}*\nFrom: Alex Silva\nNumber: +94779876543`,
+        };
       case 'pairing':
         return {
           title: 'Pairing Code Login',
           trigger: `PHONE_NUMBER=${cleanedPhone}`,
-          action: 'Calls sock.requestPairingCode() once connection.update emits readiness.',
+          action: 'Calls sock.requestPairingCode() and saves credentials into auth_info.',
           logs: [
             `[http] ${config.botName} uptime server listening on port ${config.port}`,
-            `==============================================`,
             `[auth] Pairing Code for +${cleanedPhone}: K8M2-P4XQ`,
-            `[auth] WhatsApp -> Linked Devices -> Link with phone number`,
-            `==============================================`,
             `[wa] ${config.botName} connected as ${cleanedPhone}@s.whatsapp.net`,
           ],
           outputLabel: 'Saved Credentials',
-          outputBody: `Session written to ./${config.authFolder}/creds.json and Signal pre-keys.`,
-        };
-      case 'qr':
-        return {
-          title: 'QR Code Fallback',
-          trigger: 'PHONE_NUMBER unset',
-          action: 'Renders a compact terminal QR code via qrcode-terminal (Baileys v7 safe).',
-          logs: [
-            `[http] ${config.botName} uptime server listening on port ${config.port}`,
-            `[auth] PHONE_NUMBER not set. Scan this QR code in WhatsApp:`,
-            `▄▄▄▄▄▄▄ ▄  ▄▄▄ ▄▄▄▄▄▄▄`,
-            `█ ▄▄▄ █ ▀▄▀▄▄▀ █ ▄▄▄ █`,
-            `█ ███ █ █▄▀▀ ▄ █ ███ █`,
-            `[wa] Waiting for mobile device scan...`,
-          ],
-          outputLabel: 'Note for Baileys v7',
-          outputBody: 'Uses the qr event from connection.update because printQRInTerminal was deprecated.',
-        };
-      case 'song-query':
-        return {
-          title: 'Song Search Query',
-          trigger: `${prefix}${songCmd} ${customSongInput || 'blinding lights'}`,
-          action: config.enableSongDownloader
-            ? `Searches via yt-search, downloads MP3 via yt-dlp execFile (${config.audioQuality}), sends thumbnail + audio.`
-            : 'Song downloader is currently disabled in Configure.',
-          logs: config.enableSongDownloader
-            ? [
-                `[song] Matched query "${customSongInput || 'blinding lights'}"`,
-                `[yt-search] Top result duration check <= ${config.maxSongMinutes}:00`,
-                `[yt-dlp] Extracting MP3 at ${config.audioQuality} to /tmp/wa-song-xxxxxx/track.mp3`,
-                `[wa] Sent thumbnail preview image + audio/mpeg attachment`,
-                `[fs] Cleaned up temporary directory`,
-              ]
-            : ['[messages] Ignored command because song downloader is turned off.'],
-          outputLabel: 'WhatsApp Reply Preview',
-          outputBody: config.enableSongDownloader
-            ? `Message 1: Thumbnail JPEG + caption (*Title*, Channel, Duration, Link)\nMessage 2: MP3 audio attachment (mimetype: audio/mpeg, ptt: false) with externalAdReply thumbnail.`
-            : 'No reply sent.',
-        };
-      case 'song-url':
-        return {
-          title: 'Direct YouTube URL',
-          trigger: `${prefix}${songCmd} https://youtu.be/4NRXx6U8ABQ`,
-          action: config.enableSongDownloader
-            ? 'Extracts videoId safely, fetches metadata directly via ytSearch({ videoId }), and runs yt-dlp with --no-playlist.'
-            : 'Song downloader is currently disabled in Configure.',
-          logs: config.enableSongDownloader
-            ? [
-                `[song] Extracted videoId: 4NRXx6U8ABQ`,
-                `[yt-search] Direct video metadata lookup succeeded`,
-                `[yt-dlp] execFile args: ["--no-playlist", "--extract-audio", "--audio-format", "mp3", "--audio-quality", "${config.audioQuality}", ...]`,
-                `[wa] Delivered MP3 + cleaned temp directory`,
-              ]
-            : ['[messages] Ignored command because song downloader is turned off.'],
-          outputLabel: 'Command Injection Safety',
-          outputBody: 'Uses Node execFile with an argument array (no shell), preventing unsafe characters in URLs or titles from executing commands.',
-        };
-      case 'status-image':
-        return {
-          title: 'Incoming Photo/Video Status',
-          trigger: 'remoteJid: status@broadcast (imageMessage)',
-          action: config.enableStatusSaver
-            ? 'Downloads media buffer with downloadMediaMessage and forwards to ownerJid (sock.user.id).'
-            : 'Auto status saver is currently disabled in Configure.',
-          logs: config.enableStatusSaver
-            ? [
-                `[status] Detected imageMessage from status@broadcast`,
-                `[status] Verified sender is not owner JID/LID`,
-                `[status] Downloaded buffer via downloadMediaMessage()`,
-                `[status] Saved image status from Alex Silva (+15559876543)`,
-              ]
-            : ['[messages] Ignored status@broadcast because status saver is disabled.'],
-          outputLabel: 'Forwarded Message Caption',
-          outputBody: config.enableStatusSaver
-            ? `*${config.statusCaptionHeader}*\nFrom: Alex Silva\nNumber: +15559876543\n\nWeekend coffee run`
-            : 'No media forwarded.',
-        };
-      case 'status-text':
-        return {
-          title: 'Text-Only Status',
-          trigger: 'remoteJid: status@broadcast (extendedTextMessage)',
-          action: 'Ignored cleanly without downloading or forwarding.',
-          logs: [
-            `[status] Received status@broadcast message`,
-            `[status] Unwrapped content has no imageMessage or videoMessage -> skipped`,
-          ],
-          outputLabel: 'Result',
-          outputBody: 'Only image and video status updates are forwarded to your own WhatsApp chat.',
-        };
-      case 'status-self':
-        return {
-          title: 'Owner Own Status',
-          trigger: 'remoteJid: status@broadcast (fromMe: true)',
-          action: config.ignoreSelfStatus
-            ? 'Skipped by fromMe and normalized JID/LID check.'
-            : 'Would process because ignoreSelfStatus is disabled.',
-          logs: config.ignoreSelfStatus
-            ? [`[status] Ignored self status update (fromMe / ownerJid / ownerLid match)`]
-            : [`[status] Self-status filter is disabled; proceeding to media check.`],
-          outputLabel: 'Baileys v7 LID Compatibility',
-          outputBody: 'Compares both msg.key.participantAlt and msg.key.participant against sock.user.id and sock.user.lid.',
+          outputBody: `Session written to ./${config.authFolder}/`,
         };
       case 'uptime':
         return {
           title: 'UptimeRobot HTTP Ping',
           trigger: `GET http://0.0.0.0:${config.port}/`,
-          action: 'Returns HTTP 200 immediately so Render keeps the container awake.',
-          logs: [
-            `GET / -> 200 OK`,
-            `Body: "${config.healthMessage}"`,
-            `GET /health -> 200 OK {"ok":true,"bot":"${config.botName}","whatsapp":"connected"}`,
-          ],
-          outputLabel: 'Render Health Check',
-          outputBody: `HTTP 200 text/html: ${config.healthMessage}`,
+          action: 'Returns HTTP 200 immediately so Render/Cloud stays awake.',
+          logs: [`GET / -> 200 OK ("${config.healthMessage}")`],
+          outputLabel: 'Response',
+          outputBody: `HTTP 200: ${config.healthMessage}`,
         };
     }
   }
 
-  const scenarios: { id: ScenarioId; label: string; group: string }[] = [
-    { id: 'pairing', label: 'Pairing Code', group: 'Auth' },
-    { id: 'qr', label: 'QR Fallback', group: 'Auth' },
-    { id: 'song-query', label: `${prefix}${songCmd} search`, group: 'Commands' },
-    { id: 'song-url', label: `${prefix}${songCmd} URL`, group: 'Commands' },
-    { id: 'status-image', label: 'Photo Status', group: 'Status' },
-    { id: 'status-text', label: 'Text Status', group: 'Status' },
-    { id: 'status-self', label: 'Self Status', group: 'Status' },
-    { id: 'uptime', label: 'GET / Ping', group: 'Server' },
+  const scenarios: { id: ScenarioId; label: string }[] = [
+    { id: 'menu', label: `${prefix}menu` },
+    { id: 'ping', label: `${prefix}ping` },
+    { id: 'song-fallback', label: `${prefix}${songCmd}` },
+    { id: 'tiktok', label: `${prefix}tiktok` },
+    { id: 'dp-lookup', label: `${prefix}dp` },
+    { id: 'fulldp', label: `${prefix}fulldp` },
+    { id: 'vdo', label: `${prefix}vdo` },
+    { id: 'status-image', label: 'Status Saver' },
+    { id: 'anti-delete', label: 'Anti-Delete' },
+    { id: 'view-once', label: 'View-Once' },
+    { id: 'pairing', label: 'Pairing Code' },
+    { id: 'uptime', label: 'GET / Ping' },
   ];
 
   const active = getScenario(selected);
@@ -179,7 +208,7 @@ export function SimulatorView({ config }: SimulatorViewProps) {
           Behavior Walkthrough
         </h2>
         <p className="text-sm text-slate-600 mt-1">
-          Preview how the generated bot responds to authentication events, commands, status updates, and Render health checks.
+          Preview all 10 features, command responses, background savers, and container logs.
         </p>
       </div>
 
@@ -203,21 +232,6 @@ export function SimulatorView({ config }: SimulatorViewProps) {
           );
         })}
       </div>
-
-      {selected === 'song-query' && (
-        <div className="flex flex-col sm:flex-row sm:items-center gap-3 p-4 bg-white border border-slate-200 rounded-xl">
-          <label htmlFor="sim-song-input" className="text-xs font-medium text-slate-700 whitespace-nowrap">
-            Sample query
-          </label>
-          <input
-            id="sim-song-input"
-            type="text"
-            value={customSongInput}
-            onChange={(e) => setCustomSongInput(e.target.value)}
-            className="flex-1 px-3 py-1.5 text-sm font-mono bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600"
-          />
-        </div>
-      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
         <div className="lg:col-span-5 flex flex-col justify-between p-6 bg-white border border-slate-200 rounded-xl space-y-5">

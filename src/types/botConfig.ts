@@ -18,8 +18,8 @@ export interface BotConfig {
 }
 
 export const DEFAULT_BOT_CONFIG: BotConfig = {
-  botName: 'Render WA Bot',
-  packageName: 'whatsapp-render-bot',
+  botName: 'Bunny WA Bot',
+  packageName: 'bunny-wa-bot',
   commandPrefix: '.',
   songCommand: 'song',
   pairingPhoneHint: '15551234567',

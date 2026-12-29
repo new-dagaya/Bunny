@@ -191,10 +191,10 @@ export default function App() {
             <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 pb-6 border-b border-slate-200">
               <div className="space-y-2 max-w-2xl">
                 <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 [text-wrap:balance]">
-                  WhatsApp Bot for Render with Docker
+                  Bunny WA Bot — Node 20 WhatsApp Bot Kit
                 </h1>
                 <p className="text-sm sm:text-[15px] text-slate-600 leading-relaxed">
-                  Complete @whiskeysockets/baileys v7 project with Pairing Code or QR auth, Express 24/7 uptime route, YouTube MP3 downloader, and automatic status saver.
+                  Complete @whiskeysockets/baileys v7 bot with Pairing Code/QR auth, Express uptime route, quoted Status Saver, YouTube MP3 downloader, TikTok downloader, .dp/.pp lookup, .fulldp blur-pad setter, .vdo notes, Anti-Delete, View-Once Saver, .ping, and .menu.
                 </p>
               </div>
 
