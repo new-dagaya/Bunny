@@ -472,18 +472,53 @@ async function handleUpdateCommand(sock, msg) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Facebook Video Downloader (.fb)
+// Local yt-dlp Video Downloader Helper (.fb / .ig)
+// ---------------------------------------------------------------------------
+async function downloadVideoWithYtDlp(url) {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-ytdlp-'));
+  const outPath = path.join(tempDir, 'video.mp4');
+  try {
+    await execFileAsync(
+      'yt-dlp',
+      [
+        '-f',
+        'best[ext=mp4]/best',
+        '--max-filesize',
+        '50M',
+        '--no-playlist',
+        '-o',
+        outPath,
+        url,
+      ],
+      { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 }
+    );
+
+    const buffer = await fs.readFile(outPath);
+    if (!buffer || buffer.length === 0) {
+      throw new Error('yt-dlp produced an empty MP4 file.');
+    }
+    if (buffer.length > MAX_VIDEO_BYTES) {
+      throw new Error('Downloaded video exceeds the 60 MB WhatsApp limit.');
+    }
+    return buffer;
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Facebook Video Downloader (.fb) — Local yt-dlp + ryzendesu fallback
 // ---------------------------------------------------------------------------
 function extractFacebookVideoUrl(payload) {
   const candidates = [];
-  const data = payload?.data ?? payload;
+  const data = payload?.data ?? payload?.result ?? payload;
 
   if (Array.isArray(data)) {
     for (const item of data) {
       if (typeof item === 'string' && isHttpUrl(item)) {
         candidates.push({ url: item, score: 1 });
       } else if (item && typeof item === 'object') {
-        const u = item.url || item.download || item.link;
+        const u = item.url || item.download || item.download_url || item.link;
         if (isHttpUrl(u)) {
           const resLabel = String(item.resolution || item.quality || '').toLowerCase();
           const score = /hd|1080|720/.test(resLabel) ? 3 : 2;
@@ -534,44 +569,42 @@ async function handleFacebookCommand(sock, msg, rawUrl) {
 
   await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-  const apiEndpoints = [
-    `https://api.siputzx.my.id/api/d/fb?url=${encodeURIComponent(trimmedUrl)}`,
-    `https://api.agatz.xyz/api/facebook?url=${encodeURIComponent(trimmedUrl)}`,
-  ];
-
-  let videoUrl = null;
-  let title = '';
-  let lastError = null;
-
-  for (const endpoint of apiEndpoints) {
-    try {
-      const res = await fetch(endpoint, {
-        headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
-        signal: AbortSignal.timeout(25_000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      const found = extractFacebookVideoUrl(json);
-      if (found) {
-        videoUrl = found;
-        title = String(json?.data?.title || json?.title || '').trim();
-        break;
-      }
-      throw new Error('No downloadable MP4 URL found in API response.');
-    } catch (err) {
-      lastError = err;
-      console.warn(`[fb] API failed (${endpoint.split('?')[0]}):`, err?.message || err);
-    }
+  // Primary: Local yt-dlp binary
+  try {
+    const buffer = await downloadVideoWithYtDlp(trimmedUrl);
+    await sock.sendMessage(
+      chatJid,
+      {
+        video: buffer,
+        mimetype: 'video/mp4',
+        caption: 'Downloaded via Bunny Bot',
+      },
+      { quoted: msg }
+    );
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+    return;
+  } catch (ytdlpErr) {
+    console.warn('[fb] yt-dlp failed, falling back to API:', ytdlpErr?.message || ytdlpErr);
   }
 
+  // Fallback: ryzendesu API
   try {
+    const fallbackEndpoint = `https://api.ryzendesu.vip/api/downloader/fbdl?url=${encodeURIComponent(trimmedUrl)}`;
+    const res = await fetch(fallbackEndpoint, {
+      headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) throw new Error(`Fallback API returned HTTP ${res.status}`);
+
+    const json = await res.json();
+    const videoUrl = extractFacebookVideoUrl(json);
     if (!videoUrl) {
-      throw lastError || new Error('All Facebook downloader APIs failed.');
+      throw new Error('No downloadable MP4 URL found in fallback API response.');
     }
 
     const media = await fetchMediaWithLimit(videoUrl, MAX_VIDEO_BYTES, 60_000);
     if (!media) {
-      throw new Error('Failed to fetch MP4 bytes from Facebook CDN (empty or > 60 MB).');
+      throw new Error('Failed to fetch MP4 bytes from fallback URL (empty or > 60 MB).');
     }
 
     await sock.sendMessage(
@@ -579,7 +612,7 @@ async function handleFacebookCommand(sock, msg, rawUrl) {
       {
         video: media.buffer,
         mimetype: 'video/mp4',
-        caption: title || 'Facebook Video',
+        caption: 'Downloaded via Bunny Bot',
       },
       { quoted: msg }
     );
@@ -601,10 +634,10 @@ async function handleFacebookCommand(sock, msg, rawUrl) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Instagram Video / Reels Downloader (.ig / .insta)
+// 3. Instagram Video / Reels Downloader (.ig / .insta) — Local yt-dlp + ryzendesu fallback
 // ---------------------------------------------------------------------------
 function extractInstagramItems(payload) {
-  const data = payload?.data ?? payload;
+  const data = payload?.data ?? payload?.result ?? payload;
   const rawList = Array.isArray(data)
     ? data
     : Array.isArray(data?.result)
@@ -625,7 +658,13 @@ function extractInstagramItems(payload) {
     if (typeof entry === 'string') {
       url = entry;
     } else if (entry && typeof entry === 'object') {
-      url = entry.url || entry.download_url || entry.video_url || entry.image_url || entry.link;
+      url =
+        entry.url ||
+        entry.download_url ||
+        entry.video_url ||
+        entry.image_url ||
+        entry.video ||
+        entry.link;
       hintType = String(entry.type || '').toLowerCase();
     }
 
@@ -655,37 +694,37 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
 
   await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-  const apiEndpoints = [
-    `https://api.siputzx.my.id/api/d/igdl?url=${encodeURIComponent(trimmedUrl)}`,
-    `https://api.agatz.xyz/api/instagram?url=${encodeURIComponent(trimmedUrl)}`,
-  ];
-
-  let items = [];
-  let lastError = null;
-
-  for (const endpoint of apiEndpoints) {
-    try {
-      const res = await fetch(endpoint, {
-        headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
-        signal: AbortSignal.timeout(25_000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = await res.json();
-      const found = extractInstagramItems(json);
-      if (found.length > 0) {
-        items = found;
-        break;
-      }
-      throw new Error('No downloadable media found in API response.');
-    } catch (err) {
-      lastError = err;
-      console.warn(`[ig] API failed (${endpoint.split('?')[0]}):`, err?.message || err);
-    }
+  // Primary: Local yt-dlp binary
+  try {
+    const buffer = await downloadVideoWithYtDlp(trimmedUrl);
+    await sock.sendMessage(
+      chatJid,
+      {
+        video: buffer,
+        mimetype: 'video/mp4',
+        caption: 'Downloaded via Bunny Bot',
+      },
+      { quoted: msg }
+    );
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+    return;
+  } catch (ytdlpErr) {
+    console.warn('[ig] yt-dlp failed, falling back to API:', ytdlpErr?.message || ytdlpErr);
   }
 
+  // Fallback: ryzendesu API
   try {
+    const fallbackEndpoint = `https://api.ryzendesu.vip/api/downloader/igdl?url=${encodeURIComponent(trimmedUrl)}`;
+    const res = await fetch(fallbackEndpoint, {
+      headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) throw new Error(`Fallback API returned HTTP ${res.status}`);
+
+    const json = await res.json();
+    const items = extractInstagramItems(json);
     if (items.length === 0) {
-      throw lastError || new Error('All Instagram downloader APIs failed.');
+      throw new Error('No downloadable media found in fallback API response.');
     }
 
     let sentCount = 0;
@@ -704,7 +743,7 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
           {
             video: media.buffer,
             mimetype: 'video/mp4',
-            caption: sentCount === 0 ? 'Instagram Video' : undefined,
+            caption: sentCount === 0 ? 'Downloaded via Bunny Bot' : undefined,
           },
           { quoted: msg }
         );
@@ -714,7 +753,7 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
           {
             image: media.buffer,
             mimetype: media.contentType.startsWith('image/') ? media.contentType : 'image/jpeg',
-            caption: sentCount === 0 ? 'Instagram Post' : undefined,
+            caption: sentCount === 0 ? 'Downloaded via Bunny Bot' : undefined,
           },
           { quoted: msg }
         );
@@ -987,7 +1026,7 @@ async function handleFullDpCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   if (!sock.user?.id) return;
 
-  const targetJid = sock.user.id.split(':')[0].split('@')[0] + '@s.whatsapp.net';
+  const myJid = jidNormalizedUser(sock.user.id);
   const contextInfo = extractContextInfo(msg.message);
   const quotedUnwrapped = unwrapMessage(contextInfo?.quotedMessage);
 
@@ -1034,7 +1073,14 @@ async function handleFullDpCommand(sock, msg) {
       { timeout: 30_000 }
     );
 
-    await sock.updateProfilePicture(targetJid, { url: outPath });
+    const imgBuffer = await fs.readFile(outPath);
+
+    try {
+      await sock.updateProfilePicture(myJid, imgBuffer);
+    } catch (bufErr) {
+      console.warn('[fulldp] Buffer upload failed, trying { url: outPath }:', bufErr?.message || bufErr);
+      await sock.updateProfilePicture(myJid, { url: outPath });
+    }
 
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
     await sock.sendMessage(
@@ -1042,14 +1088,14 @@ async function handleFullDpCommand(sock, msg) {
       { text: 'Profile picture updated with the full uncropped 640x640 image.' },
       { quoted: msg }
     );
-    console.log(`[fulldp] Updated profile picture for ${targetJid}`);
+    console.log(`[fulldp] Updated profile picture for ${myJid}`);
   } catch (err) {
     console.error('[fulldp] Failed:', err?.message || err);
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
         chatJid,
-        { text: 'Could not update your profile picture right now. Please try another JPG/PNG image.' },
+        { text: `Could not update profile picture: ${err?.message || String(err)}` },
         { quoted: msg }
       )
       .catch(() => {});
@@ -1271,52 +1317,54 @@ async function recoverDeletedMessage(sock, targetKey) {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Auto View-Once Saver (raw wrappers + unwrapped viewOnce: true check)
+// 10. Auto View-Once Saver (recursive deep scan for all WhatsApp clients)
 // ---------------------------------------------------------------------------
-function detectViewOnce(rawMessage) {
-  if (!rawMessage || typeof rawMessage !== 'object') return null;
+const VIEW_ONCE_WRAPPERS = new Set([
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+]);
+const VIEW_ONCE_MEDIA_KEYS = {
+  imageMessage: 'image',
+  videoMessage: 'video',
+  audioMessage: 'audio',
+};
 
-  // Check raw wrappers first (including inside ephemeralMessage)
-  const container = rawMessage.ephemeralMessage?.message || rawMessage;
-  const wrappedInner =
-    container.viewOnceMessage?.message ||
-    container.viewOnceMessageV2?.message ||
-    container.viewOnceMessageV2Extension?.message ||
-    null;
+function findViewOnceMedia(obj, insideViewOnce = false, visited = new Set(), depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 8 || visited.has(obj)) return null;
+  visited.add(obj);
 
-  if (wrappedInner) {
-    if (wrappedInner.imageMessage) {
-      return { type: 'image', mediaContent: wrappedInner.imageMessage, message: wrappedInner };
-    }
-    if (wrappedInner.videoMessage) {
-      return { type: 'video', mediaContent: wrappedInner.videoMessage, message: wrappedInner };
-    }
-    if (wrappedInner.audioMessage) {
-      return { type: 'audio', mediaContent: wrappedInner.audioMessage, message: wrappedInner };
+  // Check direct media keys at this level
+  for (const [mediaKey, shortType] of Object.entries(VIEW_ONCE_MEDIA_KEYS)) {
+    const mediaObj = obj[mediaKey];
+    if (mediaObj && typeof mediaObj === 'object') {
+      if (insideViewOnce || mediaObj.viewOnce === true) {
+        return { mediaType: mediaKey, type: shortType, mediaObj };
+      }
     }
   }
 
-  // Also check unwrapped message for viewOnce: true on image, video, or audio
-  const unwrapped = unwrapMessage(rawMessage);
-  if (unwrapped?.imageMessage?.viewOnce === true) {
-    return { type: 'image', mediaContent: unwrapped.imageMessage, message: unwrapped };
-  }
-  if (unwrapped?.videoMessage?.viewOnce === true) {
-    return { type: 'video', mediaContent: unwrapped.videoMessage, message: unwrapped };
-  }
-  if (unwrapped?.audioMessage?.viewOnce === true) {
-    return { type: 'audio', mediaContent: unwrapped.audioMessage, message: unwrapped };
+  // Recurse into nested objects (skip contextInfo to avoid false triggers on quoted replies)
+  for (const key of Object.keys(obj)) {
+    if (key === 'contextInfo' || key === 'quotedMessage') continue;
+    const child = obj[key];
+    if (!child || typeof child !== 'object' || Array.isArray(child) || Buffer.isBuffer(child)) {
+      continue;
+    }
+    const nextInside = insideViewOnce || VIEW_ONCE_WRAPPERS.has(key);
+    const found = findViewOnceMedia(child, nextInside, visited, depth + 1);
+    if (found) return found;
   }
 
   return null;
 }
 
 async function handleViewOnceMessage(sock, msg) {
-  if (msg.key.fromMe) return;
+  if (!msg?.key || msg.key.fromMe) return;
   const remoteJid = msg.key.remoteJid;
   if (!remoteJid || remoteJid === 'status@broadcast') return;
 
-  const detected = detectViewOnce(msg.message);
+  const detected = findViewOnceMedia(msg.message);
   if (!detected) return;
 
   const msgId = msg.key.id;
@@ -1331,7 +1379,7 @@ async function handleViewOnceMessage(sock, msg) {
   const senderName = msg.pushName?.trim() || 'Unknown Contact';
   const senderNumber = formatJidNumber(resolveSenderJid(msg));
   const chatLabel = await getChatLabel(sock, remoteJid);
-  const originalCaption = detected.mediaContent?.caption?.trim();
+  const originalCaption = detected.mediaObj?.caption?.trim();
 
   const captionLines = [
     '*Saved View-Once Media*',
@@ -1341,39 +1389,50 @@ async function handleViewOnceMessage(sock, msg) {
   if (originalCaption) captionLines.push('', originalCaption);
 
   try {
+    const fakeMsg = {
+      key: msg.key,
+      message: {
+        [detected.mediaType]: { ...detected.mediaObj, viewOnce: false },
+      },
+    };
+
     const buffer = await downloadMediaMessage(
-      { key: msg.key, message: detected.message },
+      fakeMsg,
       'buffer',
       {},
       { logger, reuploadRequest: sock.updateMediaMessage }
     );
-    if (!buffer || buffer.length === 0) return;
+    if (!buffer || buffer.length === 0) {
+      if (msgId) savedViewOnceIds.delete(msgId);
+      return;
+    }
 
     if (detected.type === 'image') {
       await sock.sendMessage(LOG_JID, {
         image: buffer,
         caption: captionLines.join('\n'),
-        mimetype: detected.mediaContent?.mimetype || 'image/jpeg',
+        mimetype: detected.mediaObj?.mimetype || 'image/jpeg',
         viewOnce: false,
       });
     } else if (detected.type === 'video') {
       await sock.sendMessage(LOG_JID, {
         video: buffer,
         caption: captionLines.join('\n'),
-        mimetype: detected.mediaContent?.mimetype || 'video/mp4',
+        mimetype: detected.mediaObj?.mimetype || 'video/mp4',
         viewOnce: false,
       });
     } else {
       await sock.sendMessage(LOG_JID, { text: captionLines.join('\n') });
       await sock.sendMessage(LOG_JID, {
         audio: buffer,
-        mimetype: detected.mediaContent?.mimetype || 'audio/ogg; codecs=opus',
-        ptt: Boolean(detected.mediaContent?.ptt),
+        mimetype: detected.mediaObj?.mimetype || 'audio/ogg; codecs=opus',
+        ptt: Boolean(detected.mediaObj?.ptt),
       });
     }
 
     console.log(`[view-once] Saved ${detected.type} from ${senderName} (${senderNumber}) in ${chatLabel} to ${LOG_JID}`);
   } catch (err) {
+    if (msgId) savedViewOnceIds.delete(msgId);
     console.error(`[view-once] Failed from ${senderNumber}:`, err?.message || err);
   }
 }
@@ -1540,7 +1599,7 @@ async function startBot() {
     }
   });
 
-  // Anti-Delete listener #1: messages.update (messageStubType === 68 or message === null)
+  // Anti-Delete & View-Once listener on messages.update
   sock.ev.on('messages.update', async (updates) => {
     if (!Array.isArray(updates)) return;
     for (const item of updates) {
@@ -1548,11 +1607,18 @@ async function startBot() {
         const key = item?.key;
         const update = item?.update;
         if (!key?.id || key.fromMe) continue;
+        if (update?.message) {
+          await handleViewOnceMessage(sock, {
+            key,
+            message: update.message,
+            pushName: update.pushName,
+          });
+        }
         if (update?.messageStubType === 68 || update?.message === null) {
           await recoverDeletedMessage(sock, key);
         }
       } catch (err) {
-        console.error('[anti-delete] messages.update error:', err?.message || err);
+        console.error('[messages.update] error:', err?.message || err);
       }
     }
   });
