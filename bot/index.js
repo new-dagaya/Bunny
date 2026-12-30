@@ -88,14 +88,19 @@ const YT_FETCH_HEADERS = {
   Referer: 'https://m.youtube.com/',
 };
 const MAX_GDRIVE_BYTES = 150 * 1024 * 1024; // 150 MB safety cap for Koyeb 512 MB RAM
+const MAX_APK_BYTES = 100 * 1024 * 1024; // 100 MB safety cap for .apk downloads
 const MAX_DLA_BYTES = 80 * 1024 * 1024; // 80 MB safety cap for universal downloader
-const MAX_VIEW_ONCE_CACHE = 300;
+const MAX_VIEW_ONCE_CACHE = 100; // Max 100 decrypted view-once items on disk + memory
 const MAX_LID_MAP = 1000;
+const MAX_EDIT_DEDUP = 500;
+const AUTO_VIEW_ONCE_ENABLED = process.env.AUTO_VIEW_ONCE !== 'false';
+const READMORE_STRING = String.fromCharCode(8206).repeat(4001);
 
 // Bounded in-memory caches
 const messageCache = new Map(); // msgId -> { rawMsg, remoteJid, senderJid, senderName, text, mediaType, mimetype, ptt, timestamp }
-const viewOnceCache = new Map(); // msgId -> { mediaType, mediaContent }
+const viewOnceStore = new Map(); // msgId -> { filePath, mediaType, mimetype, ptt, caption, senderName, senderNumber, timestamp }
 const lidToPnMap = new Map(); // normalized @lid -> normalized @s.whatsapp.net
+const seenEditSignatures = new Set(); // `${targetId}::${newText}` dedup across upsert/update
 const groupNameCache = new Map();
 const savedViewOnceIds = new Set();
 const pollSelectionStore = new Map(); // pollMsgId -> { kind, chatJid, quotedMsg, pollMessage, options, createdAt, processed }
@@ -248,15 +253,38 @@ function unwrapMessage(message) {
   return current;
 }
 
-function extractText(message) {
-  if (!message) return '';
-  return (
-    message.conversation ||
-    message.extendedTextMessage?.text ||
-    message.imageMessage?.caption ||
-    message.videoMessage?.caption ||
-    ''
-  ).trim();
+function extractText(messageObj, depth = 0) {
+  if (!messageObj || typeof messageObj !== 'object' || depth > 10) return '';
+
+  const direct =
+    messageObj.conversation ||
+    messageObj.extendedTextMessage?.text ||
+    messageObj.imageMessage?.caption ||
+    messageObj.videoMessage?.caption ||
+    messageObj.documentMessage?.caption;
+  if (typeof direct === 'string' && direct.trim()) return direct.trim();
+
+  for (const wrapper of [
+    'ephemeralMessage',
+    'viewOnceMessage',
+    'viewOnceMessageV2',
+    'viewOnceMessageV2Extension',
+    'editedMessage',
+    'documentWithCaptionMessage',
+    'deviceSentMessage',
+  ]) {
+    const inner = messageObj[wrapper]?.message;
+    if (inner) {
+      const found = extractText(inner, depth + 1);
+      if (found) return found;
+    }
+  }
+
+  if (messageObj.protocolMessage?.editedMessage) {
+    return extractText(messageObj.protocolMessage.editedMessage, depth + 1);
+  }
+
+  return '';
 }
 
 function extractContextInfo(message) {
@@ -1390,6 +1418,7 @@ function normalizeYouTubeSearchResults(payload) {
       title: String(v?.title || v?.name || 'Untitled').trim(),
       url,
       timestamp,
+      views: String(v?.views ?? v?.viewCount ?? v?.view_count ?? '').trim(),
       author: String(v?.author?.name || v?.author || v?.channel || '').trim(),
     });
     if (items.length >= 5) break;
@@ -2336,18 +2365,31 @@ const VIEW_ONCE_ONLY_WRAPPERS = new Set([
   'viewOnceMessageV2Extension',
 ]);
 const UNWRAP_VIEW_ONCE_CONTAINERS = [
+  'ephemeralMessage',
   'viewOnceMessage',
   'viewOnceMessageV2',
   'viewOnceMessageV2Extension',
-  'ephemeralMessage',
+  'documentWithCaptionMessage',
   'deviceSentMessage',
 ];
 
-function extractViewOnceMedia(message, wasViewOnceWrapped = false, depth = 0) {
-  if (!message || typeof message !== 'object' || depth > 10) return null;
+function sanitizeVoId(msgId) {
+  return String(msgId || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 80);
+}
+
+function getViewOnceDiskPath(msgId) {
+  const safeId = sanitizeVoId(msgId);
+  if (!safeId) return '';
+  return path.join(os.tmpdir(), `vo_${safeId}.bin`);
+}
+
+function extractViewOnceMedia(msgContent, wasViewOnceWrapped = false, depth = 0) {
+  if (!msgContent || typeof msgContent !== 'object' || depth > 12) return null;
 
   for (const wrapper of UNWRAP_VIEW_ONCE_CONTAINERS) {
-    const inner = message[wrapper]?.message;
+    const inner = msgContent[wrapper]?.message;
     if (inner && typeof inner === 'object') {
       const nextWrapped = wasViewOnceWrapped || VIEW_ONCE_ONLY_WRAPPERS.has(wrapper);
       const found = extractViewOnceMedia(inner, nextWrapped, depth + 1);
@@ -2355,32 +2397,37 @@ function extractViewOnceMedia(message, wasViewOnceWrapped = false, depth = 0) {
     }
   }
 
-  if (message.imageMessage && (wasViewOnceWrapped || message.imageMessage.viewOnce === true)) {
-    return { mediaType: 'image', mediaContent: message.imageMessage };
+  if (msgContent.imageMessage && (wasViewOnceWrapped || msgContent.imageMessage.viewOnce === true)) {
+    return { mediaType: 'image', mediaContent: msgContent.imageMessage };
   }
-  if (message.videoMessage && (wasViewOnceWrapped || message.videoMessage.viewOnce === true)) {
-    return { mediaType: 'video', mediaContent: message.videoMessage };
+  if (msgContent.videoMessage && (wasViewOnceWrapped || msgContent.videoMessage.viewOnce === true)) {
+    return { mediaType: 'video', mediaContent: msgContent.videoMessage };
   }
-  if (message.audioMessage && (wasViewOnceWrapped || message.audioMessage.viewOnce === true)) {
-    return { mediaType: 'audio', mediaContent: message.audioMessage };
+  if (msgContent.audioMessage && (wasViewOnceWrapped || msgContent.audioMessage.viewOnce === true)) {
+    return { mediaType: 'audio', mediaContent: msgContent.audioMessage };
   }
   return null;
 }
 
-async function sendUnlockedViewOnce(sock, targetJid, detected, captionText, quotedMsg = undefined) {
-  const { mediaType, mediaContent } = detected;
-  const stream = await downloadContentFromMessage(mediaContent, mediaType);
-  const buffer = await streamToBuffer(stream);
+async function sendMediaBufferUnlocked(
+  sock,
+  targetJid,
+  mediaType,
+  buffer,
+  mimetype,
+  ptt,
+  captionText,
+  quotedMsg = undefined
+) {
   if (!buffer || buffer.length === 0) return false;
-
   const opts = quotedMsg ? { quoted: quotedMsg } : undefined;
   if (mediaType === 'image') {
     await sock.sendMessage(
       targetJid,
       {
         image: buffer,
-        caption: captionText,
-        mimetype: mediaContent?.mimetype || 'image/jpeg',
+        caption: captionText || undefined,
+        mimetype: mimetype || 'image/jpeg',
         viewOnce: false,
       },
       opts
@@ -2390,8 +2437,8 @@ async function sendUnlockedViewOnce(sock, targetJid, detected, captionText, quot
       targetJid,
       {
         video: buffer,
-        caption: captionText,
-        mimetype: mediaContent?.mimetype || 'video/mp4',
+        caption: captionText || undefined,
+        mimetype: mimetype || 'video/mp4',
         viewOnce: false,
       },
       opts
@@ -2400,56 +2447,105 @@ async function sendUnlockedViewOnce(sock, targetJid, detected, captionText, quot
     if (captionText) await sock.sendMessage(targetJid, { text: captionText }, opts);
     await sock.sendMessage(targetJid, {
       audio: buffer,
-      mimetype: mediaContent?.mimetype || 'audio/ogg; codecs=opus',
-      ptt: Boolean(mediaContent?.ptt),
+      mimetype: mimetype || 'audio/ogg; codecs=opus',
+      ptt: Boolean(ptt),
     });
   }
   return true;
 }
 
-function cacheViewOnceMessage(msg) {
-  const msgId = msg?.key?.id;
-  if (!msgId || !msg?.message) return null;
-  const detected = extractViewOnceMedia(msg.message);
-  if (!detected) return null;
-
-  if (viewOnceCache.has(msgId)) viewOnceCache.delete(msgId);
-  viewOnceCache.set(msgId, {
-    mediaType: detected.mediaType,
-    mediaContent: { ...detected.mediaContent },
-  });
-  while (viewOnceCache.size > MAX_VIEW_ONCE_CACHE) {
-    viewOnceCache.delete(viewOnceCache.keys().next().value);
+async function saveViewOnceEntry(msgId, entry, buffer) {
+  const filePath = getViewOnceDiskPath(msgId);
+  if (filePath && buffer?.length) {
+    await fs.writeFile(filePath, buffer).catch((err) => {
+      console.warn('[view-once] Disk cache write failed:', err?.message || err);
+    });
   }
-  return detected;
+
+  if (viewOnceStore.has(msgId)) viewOnceStore.delete(msgId);
+  viewOnceStore.set(msgId, {
+    filePath,
+    mediaType: entry.mediaType,
+    mimetype: entry.mimetype,
+    ptt: Boolean(entry.ptt),
+    caption: entry.caption || '',
+    senderName: entry.senderName || 'Unknown Contact',
+    senderNumber: entry.senderNumber || 'Unknown',
+    timestamp: Date.now(),
+  });
+
+  // Evict oldest entries beyond MAX_VIEW_ONCE_CACHE and delete old /tmp/vo_* files
+  while (viewOnceStore.size > MAX_VIEW_ONCE_CACHE) {
+    const oldestKey = viewOnceStore.keys().next().value;
+    const oldestEntry = viewOnceStore.get(oldestKey);
+    viewOnceStore.delete(oldestKey);
+    if (oldestEntry?.filePath) {
+      fs.unlink(oldestEntry.filePath).catch(() => {});
+    }
+  }
 }
 
 async function handleViewOnceMessage(sock, msg) {
-  if (!msg?.key) return;
+  if (!msg?.key?.id || !msg?.message) return;
   const remoteJid = msg.key.remoteJid;
   if (!remoteJid || remoteJid === 'status@broadcast') return;
 
-  // Always cache view-once media (even fromMe) so manual .vv works on quoted view-once
-  const detected = cacheViewOnceMessage(msg);
-  if (!detected || msg.key.fromMe) return;
-
-  const logJid = getLogJid(sock);
-  if (!logJid) return;
+  const detected = extractViewOnceMedia(msg.message);
+  if (!detected) return;
 
   const msgId = msg.key.id;
-  if (msgId) {
-    if (savedViewOnceIds.has(msgId)) return;
-    savedViewOnceIds.add(msgId);
-    if (savedViewOnceIds.size > 500) {
-      savedViewOnceIds.delete(savedViewOnceIds.values().next().value);
+  const senderName = msg.pushName?.trim() || 'Unknown Contact';
+  const senderNumber = resolveSenderNumber(resolveSenderJid(msg), msg.key);
+  const mediaType = detected.mediaType;
+  const mediaNode = detected.mediaContent;
+  const mimetype =
+    mediaNode?.mimetype ||
+    (mediaType === 'image'
+      ? 'image/jpeg'
+      : mediaType === 'video'
+        ? 'video/mp4'
+        : 'audio/ogg; codecs=opus');
+  const ptt = Boolean(mediaNode?.ptt);
+  const originalCaption = mediaNode?.caption?.trim() || '';
+
+  // IMMEDIATELY decrypt & cache buffer on disk + viewOnceStore (even when fromMe === true)
+  let buffer = null;
+  const existing = viewOnceStore.get(msgId);
+  if (existing?.filePath && existsSync(existing.filePath)) {
+    buffer = await fs.readFile(existing.filePath).catch(() => null);
+  }
+
+  if (!buffer || buffer.length === 0) {
+    try {
+      const stream = await downloadContentFromMessage(mediaNode, mediaType);
+      buffer = await streamToBuffer(stream);
+      if (buffer && buffer.length > 0) {
+        await saveViewOnceEntry(
+          msgId,
+          { mediaType, mimetype, ptt, caption: originalCaption, senderName, senderNumber },
+          buffer
+        );
+      }
+    } catch (err) {
+      console.error(`[view-once] Immediate download failed for ${msgId}:`, err?.message || err);
+      return;
     }
   }
 
-  const senderName = msg.pushName?.trim() || 'Unknown Contact';
-  const senderNumber = resolveSenderNumber(resolveSenderJid(msg), msg.key);
-  const chatLabel = await getChatLabel(sock, remoteJid);
-  const originalCaption = detected.mediaContent?.caption?.trim();
+  if (!buffer || buffer.length === 0) return;
 
+  // Auto View-Once forward to LOG_JID (default ON, skip self-sent echoes)
+  if (!AUTO_VIEW_ONCE_ENABLED || msg.key.fromMe) return;
+  const logJid = getLogJid(sock);
+  if (!logJid) return;
+
+  if (savedViewOnceIds.has(msgId)) return;
+  savedViewOnceIds.add(msgId);
+  if (savedViewOnceIds.size > 500) {
+    savedViewOnceIds.delete(savedViewOnceIds.values().next().value);
+  }
+
+  const chatLabel = await getChatLabel(sock, remoteJid);
   const captionLines = [
     '*Saved View-Once Media*',
     `From: ${senderName} (${senderNumber})`,
@@ -2458,48 +2554,116 @@ async function handleViewOnceMessage(sock, msg) {
   if (originalCaption) captionLines.push('', originalCaption);
 
   try {
-    const ok = await sendUnlockedViewOnce(sock, logJid, detected, captionLines.join('\n'));
-    if (!ok && msgId) savedViewOnceIds.delete(msgId);
-    if (ok) console.log(`[view-once] Saved ${detected.mediaType} from ${senderName} (${senderNumber})`);
+    const ok = await sendMediaBufferUnlocked(
+      sock,
+      logJid,
+      mediaType,
+      buffer,
+      mimetype,
+      ptt,
+      captionLines.join('\n')
+    );
+    if (!ok) savedViewOnceIds.delete(msgId);
+    if (ok) console.log(`[view-once] Auto-saved ${mediaType} from ${senderName} (${senderNumber})`);
   } catch (err) {
-    if (msgId) savedViewOnceIds.delete(msgId);
-    console.error(`[view-once] Failed from ${senderNumber}:`, err?.message || err);
+    savedViewOnceIds.delete(msgId);
+    console.error(`[view-once] Auto-forward failed from ${senderNumber}:`, err?.message || err);
   }
 }
 
 async function handleManualViewOnceCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   const contextInfo = extractContextInfo(msg.message);
-  const quotedId = contextInfo?.stanzaId;
+  const stanzaId = contextInfo?.stanzaId;
   const quotedRaw = contextInfo?.quotedMessage;
 
-  // Check viewOnceCache first (WhatsApp strips url/directPath from quoted view-once objects)
-  const detected = (quotedId && viewOnceCache.get(quotedId)) || extractViewOnceMedia(quotedRaw);
+  let mediaType = null;
+  let mimetype = '';
+  let ptt = false;
+  let caption = '';
+  let buffer = null;
 
-  if (!detected) {
-    await sock.sendMessage(
-      chatJid,
-      { text: `Please reply to a View-Once photo, video, or audio with ${COMMAND_PREFIX}vv.` },
-      { quoted: msg }
-    );
-    return;
+  // 1. Check in-memory viewOnceStore and /tmp/vo_${stanzaId}.bin FIRST
+  if (stanzaId) {
+    const cached = viewOnceStore.get(stanzaId);
+    const diskPath = cached?.filePath || getViewOnceDiskPath(stanzaId);
+    if (diskPath && existsSync(diskPath)) {
+      buffer = await fs.readFile(diskPath).catch(() => null);
+    }
+    if (cached && buffer && buffer.length > 0) {
+      mediaType = cached.mediaType;
+      mimetype = cached.mimetype;
+      ptt = cached.ptt;
+      caption = cached.caption;
+    } else if (buffer && buffer.length > 0 && quotedRaw) {
+      const detectedFromQuote = extractViewOnceMedia(quotedRaw);
+      if (detectedFromQuote) {
+        mediaType = detectedFromQuote.mediaType;
+        mimetype = detectedFromQuote.mediaContent?.mimetype || '';
+        ptt = Boolean(detectedFromQuote.mediaContent?.ptt);
+        caption = detectedFromQuote.mediaContent?.caption?.trim() || '';
+      }
+    }
   }
 
-  const targetJid = chatJid.endsWith('@g.us') ? chatJid : getLogJid(sock) || chatJid;
-  const originalCaption = detected.mediaContent?.caption?.trim() || '';
+  // 2. Only if not cached, try extractViewOnceMedia(quotedMessage) + downloadContentFromMessage
+  if (!buffer || buffer.length === 0 || !mediaType) {
+    const detected = extractViewOnceMedia(quotedRaw);
+    if (!detected) {
+      await sock.sendMessage(
+        chatJid,
+        { text: `Please reply to a View-Once photo, video, or audio with ${COMMAND_PREFIX}vv.` },
+        { quoted: msg }
+      );
+      return;
+    }
+    try {
+      const stream = await downloadContentFromMessage(detected.mediaContent, detected.mediaType);
+      buffer = await streamToBuffer(stream);
+      if (!buffer || buffer.length === 0) throw new Error('Downloaded media buffer is empty.');
+      mediaType = detected.mediaType;
+      mimetype = detected.mediaContent?.mimetype || '';
+      ptt = Boolean(detected.mediaContent?.ptt);
+      caption = detected.mediaContent?.caption?.trim() || '';
+      if (stanzaId) {
+        await saveViewOnceEntry(
+          stanzaId,
+          { mediaType, mimetype, ptt, caption, senderName: 'Unknown', senderNumber: 'Unknown' },
+          buffer
+        );
+      }
+    } catch (err) {
+      console.error('[vv] Fallback download failed:', err?.message || err);
+      await sock
+        .sendMessage(
+          chatJid,
+          { text: `Could not unlock View-Once media: ${err?.message || 'Expired or unavailable'}` },
+          { quoted: msg }
+        )
+        .catch(() => {});
+      return;
+    }
+  }
 
   try {
-    await sendUnlockedViewOnce(
+    await sendMediaBufferUnlocked(
       sock,
-      targetJid,
-      detected,
-      originalCaption || 'Unlocked View-Once Media',
-      targetJid === chatJid ? msg : undefined
+      chatJid,
+      mediaType,
+      buffer,
+      mimetype,
+      ptt,
+      caption || 'Unlocked View-Once Media',
+      msg
     );
   } catch (err) {
-    console.error('[vv] Failed:', err?.message || err);
+    console.error('[vv] Send failed:', err?.message || err);
     await sock
-      .sendMessage(chatJid, { text: `Could not unlock View-Once media: ${err?.message || 'Error'}` }, { quoted: msg })
+      .sendMessage(
+        chatJid,
+        { text: `Could not send View-Once media: ${err?.message || 'Error'}` },
+        { quoted: msg }
+      )
       .catch(() => {});
   }
 }
@@ -2644,21 +2808,40 @@ async function recoverDeletedMessage(sock, targetKey) {
 
 function extractEditPayload(rawMessage, fallbackKey) {
   if (!rawMessage || typeof rawMessage !== 'object') return null;
-  const unwrapped = unwrapMessage(rawMessage) || rawMessage;
 
-  const editedProto =
-    unwrapped.editedMessage?.message?.protocolMessage ||
+  const proto =
+    rawMessage.protocolMessage ||
+    rawMessage.ephemeralMessage?.message?.protocolMessage ||
     rawMessage.editedMessage?.message?.protocolMessage ||
-    (unwrapped.protocolMessage?.type === 14 || unwrapped.protocolMessage?.type === 'MESSAGE_EDIT'
-      ? unwrapped.protocolMessage
-      : null);
+    unwrapMessage(rawMessage)?.protocolMessage;
 
-  if (editedProto && (editedProto.type === 14 || editedProto.type === 'MESSAGE_EDIT' || editedProto.editedMessage)) {
-    const newInner = unwrapMessage(editedProto.editedMessage);
-    const newText = extractText(newInner);
-    const targetId = editedProto.key?.id || fallbackKey?.id;
+  if (
+    proto &&
+    (proto.type === 14 || proto.type === 'MESSAGE_EDIT' || proto.editedMessage)
+  ) {
+    const newText = extractText(proto.editedMessage);
+    const targetId = proto.key?.id || fallbackKey?.id;
     if (targetId && newText) {
-      return { targetId, newText, remoteJid: editedProto.key?.remoteJid || fallbackKey?.remoteJid };
+      return {
+        targetId,
+        newText,
+        remoteJid: proto.key?.remoteJid || fallbackKey?.remoteJid,
+        targetKey: proto.key || fallbackKey,
+      };
+    }
+  }
+
+  if (rawMessage.editedMessage) {
+    const newText = extractText(rawMessage.editedMessage);
+    const targetId =
+      rawMessage.editedMessage?.message?.protocolMessage?.key?.id || fallbackKey?.id;
+    if (targetId && newText) {
+      return {
+        targetId,
+        newText,
+        remoteJid: fallbackKey?.remoteJid,
+        targetKey: fallbackKey,
+      };
     }
   }
 
@@ -2670,11 +2853,19 @@ async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
   const edit = extractEditPayload(rawMessage, msgKey);
   if (!edit) return;
 
+  // Deduplicate across messages.upsert & messages.update
+  const signature = `${edit.targetId}::${edit.newText}`;
+  if (seenEditSignatures.has(signature)) return;
+  seenEditSignatures.add(signature);
+  while (seenEditSignatures.size > MAX_EDIT_DEDUP) {
+    seenEditSignatures.delete(seenEditSignatures.values().next().value);
+  }
+
   const logJid = getLogJid(sock);
   if (!logJid) return;
 
   const cached = messageCache.get(edit.targetId);
-  const senderJid = cached?.senderJid || resolveSenderJid({ key: msgKey });
+  const senderJid = cached?.senderJid || resolveSenderJid({ key: edit.targetKey || msgKey });
   const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
   const ownerLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
   const senderNorm = senderJid ? jidNormalizedUser(senderJid) : '';
@@ -2685,17 +2876,28 @@ async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
   const originalText = cached?.text || '(original message not in cache)';
   if (cached && cached.text === edit.newText) return;
 
+  // Update cache with new text so subsequent edits show proper before/after
   if (cached) {
     cached.text = edit.newText;
     cached.timestamp = Date.now();
+  } else {
+    messageCache.set(edit.targetId, {
+      rawMsg: { key: edit.targetKey || msgKey, message: rawMessage },
+      remoteJid: edit.remoteJid || msgKey.remoteJid,
+      chatJid: edit.remoteJid || msgKey.remoteJid,
+      senderJid,
+      pushName: pushName?.trim() || 'Unknown Contact',
+      senderName: pushName?.trim() || 'Unknown Contact',
+      text: edit.newText,
+      mediaType: null,
+      mimetype: null,
+      ptt: false,
+      timestamp: Date.now(),
+    });
   }
 
-  const unwrappedEditMsg = unwrapMessage(rawMessage);
   const senderName = cached?.pushName || pushName?.trim() || 'Unknown Contact';
-  const senderNumber = resolveSenderNumber(
-    senderJid,
-    unwrappedEditMsg?.protocolMessage?.key || msgKey
-  );
+  const senderNumber = resolveSenderNumber(senderJid, edit.targetKey || msgKey);
   const chatLabel = await getChatLabel(sock, cached?.chatJid || edit.remoteJid || msgKey.remoteJid);
 
   const report = [
@@ -3535,72 +3737,581 @@ async function handleUniversalDownloadCommand(sock, msg, rawArgs) {
   }
 }
 
-async function handleMenuCommand(sock, msg) {
+// ---------------------------------------------------------------------------
+// 12. V4 Features (.alive, .apk, .yts, .img, .tts, .trt) & Group Admin (.kick/.promote/.demote)
+// ---------------------------------------------------------------------------
+async function handleAliveCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
-  const { dateStr, timeStr, dayStr } = getColomboParts(new Date());
   const usedMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
-  const p = COMMAND_PREFIX;
+  const slTime = formatColomboTimestamp(new Date());
 
-  const menuText = [
-    `╔════════════════════════════╗`,
-    `║        BUNNY WA BOT        ║`,
-    `╚════════════════════════════╝`,
-    ``,
-    `┌─〔 Bot Information 〕`,
-    `│ • Date   : ${dateStr}`,
-    `│ • Time   : ${timeStr}`,
-    `│ • Day    : ${dayStr}`,
-    `│ • RAM    : ${usedMb} MB / 512 MB`,
-    `│ • Uptime : ${formatUptime(process.uptime())}`,
-    `│ • Prefix : ${p}`,
-    `└────────────────────────────`,
-    ``,
-    `┌─〔 General 〕`,
-    `│ • ${p}menu / ${p}sm`,
-    `│ • ${p}ping`,
-    `│ • ${p}sys / ${p}status (owner)`,
-    `│ • ${p}update (owner)`,
-    `│ • ${p}session (owner)`,
-    `└────────────────────────────`,
-    ``,
-    `┌─〔 Downloads (Poll Search & URL) 〕`,
-    `│ • ${p}song / ${p}yta / ${p}play <query | URL>`,
-    `│ • ${p}vdo / ${p}ytv <query | YT URL>`,
-    `│ • ${p}fb <Facebook URL>`,
-    `│ • ${p}ig / ${p}insta <Instagram URL>`,
-    `│ • ${p}tiktok / ${p}tt <TikTok URL>`,
-    `│ • ${p}gdrive / ${p}gdirect <Drive URL>`,
-    `│ • ${p}dla [mp3] <any supported URL>`,
-    `└────────────────────────────`,
-    ``,
-    `┌─〔 Media, Stickers & Tools 〕`,
-    `│ • ${p}sticker / ${p}s (reply img/vid)`,
-    `│ • ${p}cc / ${p}circle (circle sticker)`,
-    `│ • ${p}take <packname> (reply sticker)`,
-    `│ • ${p}toimg / ${p}photo (reply sticker)`,
-    `│ • ${p}mp3 / ${p}tomp3 (reply vid/audio)`,
-    `│ • ${p}readmore <top> | <hidden>`,
-    `│ • ${p}vv (reply View-Once media)`,
-    `│ • ${p}save (reply WhatsApp Status)`,
-    `└────────────────────────────`,
-    ``,
-    `┌─〔 Profile & Group Tools 〕`,
-    `│ • ${p}dp / ${p}pp <number | reply | @tag>`,
-    `│ • ${p}fulldp / ${p}fullpp (reply image)`,
-    `│ • ${p}jid (chat or replied user)`,
-    `│ • ${p}tagall [text] (admin/owner)`,
-    `│ • ${p}hidetag <text> (admin/owner)`,
-    `│ • ${p}antilink on | off (admin/owner)`,
-    `└────────────────────────────`,
-    ``,
-    `┌─〔 Active Background Savers 〕`,
-    `│ • Auto Status Saver -> LOG_JID`,
-    `│ • Auto View-Once Saver -> LOG_JID`,
-    `│ • Anti-Delete & Anti-Edit -> LOG_JID`,
-    `│ • Auto /tmp Cleanup (every 6h)`,
-    `└────────────────────────────`,
+  const card = [
+    '╭━━〔 🤖 *BUNNY WA BOT — ALIVE* 〕━━╮',
+    '┃',
+    '┃ 🟢 *Status:* Online & Running',
+    `┃ 🕒 *SL Time:* ${slTime}`,
+    `┃ ⏱️ *Uptime:* ${formatUptime(process.uptime())}`,
+    `┃ 🧠 *RAM:* ${usedMb} MB / 512 MB`,
+    '┃ ☁️ *Platform:* Koyeb',
+    '┃',
+    `╰━━〔 Type ${COMMAND_PREFIX}menu for commands 〕━━╯`,
   ].join('\n');
 
+  await sock.sendMessage(chatJid, { text: card }, { quoted: msg });
+}
+
+async function handleApkCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const query = (rawArgs || '').trim();
+  if (!query) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Usage: ${COMMAND_PREFIX}apk <app name>` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  let tempDir = null;
+
+  try {
+    const searchUrl = `https://ws75.aptoide.com/api/7/apps/search?query=${encodeURIComponent(query)}&limit=1`;
+    const res = await fetch(searchUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': DESKTOP_USER_AGENT },
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) throw new Error(`Aptoide API HTTP ${res.status}`);
+    const json = await res.json();
+    const app = json?.datalist?.list?.[0];
+    if (!app) throw new Error('No matching APK found on Aptoide.');
+
+    const apkUrl = app?.file?.path || app?.file?.path_alt;
+    if (!isHttpUrl(apkUrl)) throw new Error('No downloadable APK URL available.');
+
+    const reportedSize = Number(app?.file?.filesize || app?.size || 0);
+    if (reportedSize > MAX_APK_BYTES) {
+      await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      await sock.sendMessage(
+        chatJid,
+        {
+          text: `*${app.name}* is ${(reportedSize / 1024 / 1024).toFixed(1)} MB, exceeding the 100 MB safety cap.`,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-apk-'));
+    const outPath = path.join(tempDir, 'app.apk');
+    const dlRes = await axios.get(apkUrl, {
+      responseType: 'stream',
+      maxRedirects: 5,
+      timeout: 180_000,
+      headers: { 'User-Agent': DESKTOP_USER_AGENT },
+    });
+
+    const contentLength = Number(dlRes.headers['content-length'] || 0);
+    if (contentLength > MAX_APK_BYTES) {
+      dlRes.data.destroy();
+      throw new Error(`APK exceeds 100 MB limit (${(contentLength / 1024 / 1024).toFixed(1)} MB).`);
+    }
+
+    let downloaded = 0;
+    dlRes.data.on('data', (chunk) => {
+      downloaded += chunk.length;
+      if (downloaded > MAX_APK_BYTES) {
+        dlRes.data.destroy(new Error('APK exceeded 100 MB safety limit.'));
+      }
+    });
+
+    await pipeline(dlRes.data, createWriteStream(outPath));
+    if (downloaded === 0) throw new Error('Downloaded APK is empty.');
+
+    const safeName = `${String(app.name || query).replace(/[\\/:*?"<>|]/g, '_').slice(0, 60)}.apk`;
+    const version = app?.file?.vername || 'latest';
+    const caption = [
+      `📦 *${app.name || query}*`,
+      `🔖 Version: ${version}`,
+      `📏 Size: ${(downloaded / 1024 / 1024).toFixed(2)} MB`,
+      'Downloaded via Bunny Bot',
+    ].join('\n');
+
+    await sock.sendMessage(
+      chatJid,
+      {
+        document: { url: outPath },
+        fileName: safeName,
+        mimetype: 'application/vnd.android.package-archive',
+        caption,
+      },
+      { quoted: msg }
+    );
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[apk] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `Could not download APK: ${err?.message || 'Error'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function handleYtsCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const query = (rawArgs || '').trim();
+  if (!query) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Usage: ${COMMAND_PREFIX}yts <search query>` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+
+  try {
+    let items = [];
+    try {
+      const res = await fetch(
+        `https://api.eliteprotech.site/search/ytsearch?q=${encodeURIComponent(query)}`,
+        {
+          headers: { Accept: 'application/json', 'User-Agent': DESKTOP_USER_AGENT },
+          signal: AbortSignal.timeout(20_000),
+        }
+      );
+      if (res.ok) {
+        items = normalizeYouTubeSearchResults(await res.json());
+      }
+    } catch (apiErr) {
+      console.warn('[yts] eliteprotech failed, falling back:', apiErr?.message || apiErr);
+    }
+
+    if (items.length === 0) {
+      items = await searchYouTubeTop5(query);
+    }
+
+    if (items.length === 0) {
+      throw new Error('No YouTube results found.');
+    }
+
+    const lines = [`🔎 *YouTube Search Results for:* ${query}`, ''];
+    items.slice(0, 5).forEach((item, idx) => {
+      lines.push(`*${idx + 1}. ${item.title}*`);
+      const meta = [];
+      if (item.timestamp) meta.push(`⏱️ ${item.timestamp}`);
+      if (item.views) meta.push(`👁️ ${item.views}`);
+      if (meta.length > 0) lines.push(`   ${meta.join(' | ')}`);
+      lines.push(`   🔗 ${item.url}`);
+      lines.push('');
+    });
+
+    await sock.sendMessage(chatJid, { text: lines.join('\n').trim() }, { quoted: msg });
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[yts] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `YouTube search failed: ${err?.message || 'Error'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  }
+}
+
+function extractImageUrlsFromPayload(payload) {
+  const candidates =
+    payload?.data || payload?.result || payload?.results || payload?.images || payload;
+  const list = Array.isArray(candidates) ? candidates : [];
+  const urls = [];
+  const seen = new Set();
+  for (const item of list) {
+    const candidate =
+      typeof item === 'string'
+        ? item
+        : item?.images_url ||
+          item?.image ||
+          item?.url ||
+          item?.original ||
+          item?.link ||
+          item?.img;
+    if (isHttpUrl(candidate) && !seen.has(candidate)) {
+      seen.add(candidate);
+      urls.push(candidate);
+    }
+    if (urls.length >= 10) break;
+  }
+  return urls;
+}
+
+async function handleImgCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const query = (rawArgs || '').trim();
+  if (!query) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Usage: ${COMMAND_PREFIX}img <search query>` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+
+  const endpoints = [
+    `https://api.siputzx.my.id/api/s/pinterest?query=${encodeURIComponent(query)}`,
+    `https://api.eliteprotech.site/search/pinterest?q=${encodeURIComponent(query)}`,
+  ];
+
+  let urls = [];
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        headers: { Accept: 'application/json', 'User-Agent': DESKTOP_USER_AGENT },
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!res.ok) continue;
+      const json = await res.json();
+      urls = extractImageUrlsFromPayload(json);
+      if (urls.length > 0) break;
+    } catch (err) {
+      console.warn(`[img] Endpoint failed (${endpoint.split('?')[0]}):`, err?.message || err);
+    }
+  }
+
+  if (urls.length === 0) {
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock.sendMessage(
+      chatJid,
+      { text: `No images found for "${query}".` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  let sent = 0;
+  for (const url of urls) {
+    if (sent >= 3) break;
+    try {
+      const media = await fetchMediaWithLimit(url, MAX_IMAGE_BYTES, 25_000, {
+        'User-Agent': DESKTOP_USER_AGENT,
+      });
+      if (!media || !isValidMediaBuffer(media.buffer, 5 * 1024, media.contentType)) continue;
+      if (sent > 0) await new Promise((r) => setTimeout(r, 1500));
+      await sock.sendMessage(
+        chatJid,
+        {
+          image: media.buffer,
+          mimetype: media.contentType.startsWith('image/') ? media.contentType : 'image/jpeg',
+          caption: sent === 0 ? `🖼️ Results for: *${query}*` : undefined,
+        },
+        { quoted: msg }
+      );
+      sent += 1;
+    } catch (err) {
+      console.warn('[img] Failed sending item:', err?.message || err);
+    }
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: sent > 0 ? '✅' : '❌', key: msg.key } }).catch(() => {});
+  if (sent === 0) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Could not download HD images for "${query}".` },
+      { quoted: msg }
+    );
+  }
+}
+
+async function handleTtsCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const contextInfo = extractContextInfo(msg.message);
+  const quotedText = extractText(contextInfo?.quotedMessage);
+
+  let input = (rawArgs || '').trim();
+  let lang = 'en';
+  const langMatch = input.match(/^([a-z]{2}(?:-[a-z]{2})?)\s+([\s\S]+)$/i);
+  if (langMatch) {
+    lang = langMatch[1].toLowerCase();
+    input = langMatch[2].trim();
+  } else if (/^[a-z]{2}(?:-[a-z]{2})?$/i.test(input) && quotedText) {
+    lang = input.toLowerCase();
+    input = quotedText;
+  } else if (!input && quotedText) {
+    input = quotedText;
+  }
+
+  if (!input) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Usage: ${COMMAND_PREFIX}tts <text> or ${COMMAND_PREFIX}tts si <sinhala text>` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  let tempDir = null;
+
+  try {
+    const safeText = input.slice(0, 200);
+    const ttsUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(safeText)}&tl=${encodeURIComponent(lang)}&client=tw-ob`;
+    const res = await fetch(ttsUrl, {
+      headers: { 'User-Agent': DESKTOP_USER_AGENT },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
+    const mp3Buffer = Buffer.from(await res.arrayBuffer());
+    if (mp3Buffer.length < 256) throw new Error('Generated TTS audio was empty.');
+
+    // Convert MP3 to OGG/Opus for native WhatsApp voice note waveform playback
+    let audioBuffer = mp3Buffer;
+    let mimetype = 'audio/mpeg';
+    try {
+      tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-tts-'));
+      const inPath = path.join(tempDir, 'in.mp3');
+      const outPath = path.join(tempDir, 'out.ogg');
+      await fs.writeFile(inPath, mp3Buffer);
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', inPath, '-c:a', 'libopus', '-b:a', '48k', '-vn', outPath],
+        { timeout: 25_000 }
+      );
+      audioBuffer = await fs.readFile(outPath);
+      mimetype = 'audio/ogg; codecs=opus';
+    } catch {
+      // Fallback to raw MP3 if libopus conversion is unavailable
+    }
+
+    await sock.sendMessage(
+      chatJid,
+      { audio: audioBuffer, mimetype, ptt: true },
+      { quoted: msg }
+    );
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[tts] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(chatJid, { text: `TTS failed: ${err?.message || 'Error'}` }, { quoted: msg })
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function handleTrtCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const contextInfo = extractContextInfo(msg.message);
+  const quotedText = extractText(contextInfo?.quotedMessage);
+
+  const trimmed = (rawArgs || '').trim();
+  const match = trimmed.match(/^([a-z]{2}(?:-[a-zA-Z]{2})?)(?:\s+([\s\S]+))?$/);
+  if (!match) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: `Usage: ${COMMAND_PREFIX}trt <lang> <text>\nOr reply to a message with ${COMMAND_PREFIX}trt si`,
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const targetLang = match[1].toLowerCase();
+  const textToTranslate = (match[2] || quotedText || '').trim();
+  if (!textToTranslate) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Provide text or reply to a message with ${COMMAND_PREFIX}trt ${targetLang}.` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+
+  try {
+    const trtUrl = `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(textToTranslate)}`;
+    const res = await fetch(trtUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': DESKTOP_USER_AGENT },
+      signal: AbortSignal.timeout(20_000),
+    });
+    if (!res.ok) throw new Error(`Translate HTTP ${res.status}`);
+    const json = await res.json();
+    const translated = Array.isArray(json?.[0])
+      ? json[0].map((seg) => (Array.isArray(seg) ? seg[0] : '')).join('')
+      : '';
+    if (!translated) throw new Error('Empty translation returned.');
+    const detectedLang = String(json?.[2] || 'auto').toUpperCase();
+
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: `🌐 *Translation (${detectedLang} → ${targetLang.toUpperCase()})*\n\n${translated}`,
+      },
+      { quoted: msg }
+    );
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[trt] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `Translation failed: ${err?.message || 'Error'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  }
+}
+
+async function handleGroupParticipantAction(sock, msg, rawArgs, action) {
+  const chatJid = msg.key.remoteJid;
+  if (!chatJid.endsWith('@g.us')) {
+    await sock.sendMessage(chatJid, { text: 'This command only works in group chats.' }, { quoted: msg });
+    return;
+  }
+
+  let metadata;
+  try {
+    metadata = await sock.groupMetadata(chatJid);
+  } catch {
+    await sock.sendMessage(chatJid, { text: 'Could not load group info.' }, { quoted: msg });
+    return;
+  }
+
+  if (!(await isGroupAdminOrOwner(sock, msg, metadata))) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Only group admins or the bot owner can use this command.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const contextInfo = extractContextInfo(msg.message);
+  const targets = [];
+  if (Array.isArray(contextInfo?.mentionedJid) && contextInfo.mentionedJid.length > 0) {
+    targets.push(...contextInfo.mentionedJid);
+  } else if (contextInfo?.participant) {
+    targets.push(contextInfo.participant);
+  } else {
+    const digits = normalizePhoneNumber(rawArgs);
+    if (digits) targets.push(`${digits}@s.whatsapp.net`);
+  }
+
+  const uniqueTargets = [...new Set(targets.map((j) => jidNormalizedUser(j)).filter(Boolean))];
+  if (uniqueTargets.length === 0) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Reply to a user or mention them: ${COMMAND_PREFIX}${action === 'remove' ? 'kick' : action} @user` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  try {
+    await sock.groupParticipantsUpdate(chatJid, uniqueTargets, action);
+    const label =
+      action === 'remove' ? 'Removed' : action === 'promote' ? 'Promoted to Admin' : 'Demoted to Member';
+    const mentionsText = uniqueTargets.map((j) => `@${j.split('@')[0].split(':')[0]}`).join(', ');
+    await sock.sendMessage(
+      chatJid,
+      { text: `✅ ${label}: ${mentionsText}`, mentions: uniqueTargets },
+      { quoted: msg }
+    );
+  } catch (err) {
+    console.error(`[group-${action}] Failed:`, err?.message || err);
+    await sock.sendMessage(
+      chatJid,
+      { text: `Action failed (make sure the bot is a group admin): ${err?.message || 'Error'}` },
+      { quoted: msg }
+    );
+  }
+}
+
+async function handleMenuCommand(sock, msg) {
+  const chatJid = msg.key.remoteJid;
+  const slTime = formatColomboTimestamp(new Date());
+  const usedMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
+  const userName = msg.pushName?.trim() || resolveSenderNumber(resolveSenderJid(msg), msg.key);
+  const p = COMMAND_PREFIX;
+
+  const header = [
+    `╔══════════════════════════════╗`,
+    `║        🤖 BUNNY WA BOT       ║`,
+    `╠══════════════════════════════╣`,
+    `║ 👤 User    : ${userName}`,
+    `║ 🕒 SL Time : ${slTime}`,
+    `║ ⏱️ Uptime  : ${formatUptime(process.uptime())}`,
+    `║ 🧠 RAM     : ${usedMb} MB / 512 MB`,
+    `╚══════════════════════════════╝`,
+    `Tap *Read more* below to view all commands 👇`,
+  ].join('\n');
+
+  const body = [
+    `1. 📥 *DOWNLOADERS*`,
+    `   • ${p}song / ${p}yta <query | URL>`,
+    `   • ${p}vdo / ${p}ytv <query | URL>`,
+    `   • ${p}yts <query>`,
+    `   • ${p}tt <TikTok URL>`,
+    `   • ${p}ig <Instagram URL>`,
+    `   • ${p}fb <Facebook URL>`,
+    `   • ${p}gdrive <Drive URL>`,
+    `   • ${p}apk <app name>`,
+    `   • ${p}img <query>`,
+    `   • ${p}dla [mp3] <URL>`,
+    ``,
+    `2. 🎨 *STICKER & MEDIA*`,
+    `   • ${p}sticker / ${p}s (reply img/vid)`,
+    `   • ${p}cc / ${p}circle (circle sticker)`,
+    `   • ${p}take <packname> (reply sticker)`,
+    `   • ${p}toimg (reply sticker)`,
+    `   • ${p}mp3 (reply vid/audio)`,
+    `   • ${p}tts [lang] <text>`,
+    ``,
+    `3. 👁️ *PRIVACY & ANTI-SPY*`,
+    `   • ${p}vv (reply View-Once)`,
+    `   • Auto View-Once (${AUTO_VIEW_ONCE_ENABLED ? 'ON' : 'OFF'})`,
+    `   • Anti-Delete (ON)`,
+    `   • Anti-Edit (ON)`,
+    `   • ${p}save (reply Status)`,
+    ``,
+    `4. 🛠️ *UTILITIES & PROFILE*`,
+    `   • ${p}fulldp / ${p}fullpp (reply image)`,
+    `   • ${p}dp <number | reply | @tag>`,
+    `   • ${p}trt <lang> <text>`,
+    `   • ${p}readmore <top> | <hidden>`,
+    `   • ${p}jid`,
+    ``,
+    `5. 👥 *GROUP ADMIN*`,
+    `   • ${p}tagall [text]`,
+    `   • ${p}hidetag <text>`,
+    `   • ${p}antilink on | off`,
+    `   • ${p}kick @user / reply`,
+    `   • ${p}promote @user / reply`,
+    `   • ${p}demote @user / reply`,
+    ``,
+    `6. ⚙️ *SYSTEM & BOT*`,
+    `   • ${p}alive`,
+    `   • ${p}sys / ${p}status`,
+    `   • ${p}ping`,
+    `   • ${p}menu`,
+    `   • ${p}update (owner)`,
+    `   • ${p}session (owner)`,
+  ].join('\n');
+
+  const menuText = `${header}${READMORE_STRING}\n\n${body}`;
   await sock.sendMessage(chatJid, { text: menuText }, { quoted: msg });
 }
 
@@ -3768,27 +4479,29 @@ async function startBot() {
         }
 
         if (update?.message) {
-          cacheViewOnceMessage({ key, message: update.message });
+          await handleViewOnceMessage(sock, {
+            key,
+            message: update.message,
+            pushName: update.pushName,
+          });
         }
 
         if (key.fromMe) continue;
 
         if (update?.message) {
           const updProto =
-            update.message.protocolMessage || unwrapMessage(update.message)?.protocolMessage;
+            update.message.protocolMessage ||
+            update.message.ephemeralMessage?.message?.protocolMessage ||
+            unwrapMessage(update.message)?.protocolMessage;
           if (
             update.message.editedMessage ||
-            updProto?.type === 14 ||
-            updProto?.type === 'MESSAGE_EDIT' ||
-            updProto?.editedMessage
+            (updProto &&
+              (updProto.type === 14 ||
+                updProto.type === 'MESSAGE_EDIT' ||
+                updProto.editedMessage))
           ) {
             await handleEditedMessage(sock, update.message, key, update.pushName);
           }
-          await handleViewOnceMessage(sock, {
-            key,
-            message: update.message,
-            pushName: update.pushName,
-          });
         }
 
         if (update?.messageStubType === 68 || update?.message === null) {
@@ -3800,7 +4513,7 @@ async function startBot() {
     }
   });
 
-  // Main listener: statuses, revocations, edits, view-once, cache, anti-link & commands
+  // Main listener: view-once capture, statuses, revocations, edits, cache, anti-link & commands
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (!Array.isArray(messages)) return;
 
@@ -3811,15 +4524,22 @@ async function startBot() {
         recordLidMapping(msg.key);
         const remoteJid = msg.key.remoteJid;
 
+        // 0. Auto View-Once Capture & Saver FIRST (BEFORE any fromMe or command filter)
+        if (remoteJid !== 'status@broadcast') {
+          await handleViewOnceMessage(sock, msg);
+        }
+
         // 1. Auto Status Saver -> LOG_JID (with { quoted: msg } live tap-to-play)
         if (remoteJid === 'status@broadcast') {
           await handleStatusBroadcast(sock, msg);
           continue;
         }
 
-        // 2. Anti-Delete (protocolMessage type 0 / REVOKE) & Anti-Edit (type 14 / editedMessage)
+        // 2. Anti-Delete (protocolMessage type 0 / REVOKE) & Anti-Edit (type 14 / MESSAGE_EDIT / editedMessage)
         const protocolMsg =
-          msg.message.protocolMessage || unwrapMessage(msg.message)?.protocolMessage;
+          msg.message?.protocolMessage ||
+          msg.message?.ephemeralMessage?.message?.protocolMessage ||
+          unwrapMessage(msg.message)?.protocolMessage;
         if (protocolMsg && (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE')) {
           if (!msg.key.fromMe) {
             await recoverDeletedMessage(sock, protocolMsg.key || msg.key);
@@ -3827,7 +4547,7 @@ async function startBot() {
           continue;
         }
         if (
-          msg.message.editedMessage ||
+          msg.message?.editedMessage ||
           (protocolMsg &&
             (protocolMsg.type === 14 ||
               protocolMsg.type === 'MESSAGE_EDIT' ||
@@ -3837,16 +4557,13 @@ async function startBot() {
           continue;
         }
 
-        // 3. Auto View-Once Saver & Cache (all upsert types, caches even fromMe for manual .vv)
-        await handleViewOnceMessage(sock, msg);
-
-        // 4. Cache incoming non-self messages (capped at 2,000)
+        // 3. Cache incoming non-self messages (capped at 2,000)
         cacheIncomingMessage(msg);
 
-        // 5. Only run Anti-Link & commands on live 'notify' events
+        // 4. Only run Anti-Link & commands on live 'notify' events
         if (type !== 'notify') continue;
 
-        const text = extractText(unwrapMessage(msg.message));
+        const text = extractText(msg.message);
         if (text && (await enforceAntiLink(sock, msg, text))) continue;
         if (!text || !text.startsWith(COMMAND_PREFIX)) continue;
 
@@ -3859,6 +4576,9 @@ async function startBot() {
           case 'menu':
           case 'sm':
             await handleMenuCommand(sock, msg);
+            break;
+          case 'alive':
+            await handleAliveCommand(sock, msg);
             break;
           case 'ping':
             await handlePingCommand(sock, msg);
@@ -3885,6 +4605,9 @@ async function startBot() {
             if (!args && (await handleVideoNoteCommand(sock, msg))) break;
             await handleYouTubeCommand(sock, msg, args, 'video');
             break;
+          case 'yts':
+            await handleYtsCommand(sock, msg, args);
+            break;
           case 'fb':
             await handleFacebookCommand(sock, msg, args);
             break;
@@ -3899,6 +4622,12 @@ async function startBot() {
           case 'gdrive':
           case 'gdirect':
             await handleGDriveCommand(sock, msg, args);
+            break;
+          case 'apk':
+            await handleApkCommand(sock, msg, args);
+            break;
+          case 'img':
+            await handleImgCommand(sock, msg, args);
             break;
           case 'dla':
             await handleUniversalDownloadCommand(sock, msg, args);
@@ -3931,6 +4660,12 @@ async function startBot() {
           case 'tomp3':
             await handleToMp3Command(sock, msg);
             break;
+          case 'tts':
+            await handleTtsCommand(sock, msg, args);
+            break;
+          case 'trt':
+            await handleTrtCommand(sock, msg, args);
+            break;
           case 'readmore':
             await handleReadmoreCommand(sock, msg, args);
             break;
@@ -3951,6 +4686,15 @@ async function startBot() {
             break;
           case 'antilink':
             await handleAntiLinkCommand(sock, msg, args);
+            break;
+          case 'kick':
+            await handleGroupParticipantAction(sock, msg, args, 'remove');
+            break;
+          case 'promote':
+            await handleGroupParticipantAction(sock, msg, args, 'promote');
+            break;
+          case 'demote':
+            await handleGroupParticipantAction(sock, msg, args, 'demote');
             break;
           default:
             break;
