@@ -23,7 +23,7 @@ import path from 'node:path';
 // Configuration
 // ---------------------------------------------------------------------------
 const BOT_NAME = 'Bunny WA Bot';
-const PORT = Number(process.env.PORT) || 3000;
+const PORT = Number(process.env.PORT) || 8000;
 const AUTH_DIR_NAME = process.env.AUTH_DIR || 'auth_info';
 const AUTH_DIR = path.resolve(AUTH_DIR_NAME);
 const COMMAND_PREFIX = process.env.COMMAND_PREFIX || '.';
@@ -1494,6 +1494,7 @@ async function handleMenuCommand(sock, msg) {
     `│ • ${p}menu / ${p}sm`,
     `│ • ${p}ping`,
     `│ • ${p}update (owner only)`,
+    `│ • ${p}session (owner only)`,
     `└──────────────────────────`,
     ``,
     `┌─〔 Media & Downloads 〕`,
@@ -1535,9 +1536,80 @@ function scheduleReconnect() {
   }, delayMs);
 }
 
+// ---------------------------------------------------------------------------
+// Database-Free Session Persistence (SESSION_BASE64)
+// ---------------------------------------------------------------------------
+async function restoreSessionFromEnv() {
+  const sessionBase64 = (process.env.SESSION_BASE64 || '').trim();
+  if (!sessionBase64) return;
+
+  const credsPath = path.join(AUTH_DIR, 'creds.json');
+  if (existsSync(credsPath)) return;
+
+  try {
+    await fs.mkdir(AUTH_DIR, { recursive: true });
+    const decoded = Buffer.from(sessionBase64, 'base64');
+    if (decoded.length === 0) {
+      console.warn('[auth] SESSION_BASE64 decoded to empty data; skipping restore.');
+      return;
+    }
+    // Validate JSON structure before persisting credentials
+    JSON.parse(decoded.toString('utf8'));
+    await fs.writeFile(credsPath, decoded);
+    console.log(`[auth] Restored ${path.relative(process.cwd(), credsPath)} from SESSION_BASE64.`);
+  } catch (err) {
+    console.error('[auth] Failed to restore SESSION_BASE64:', err?.message || err);
+  }
+}
+
+async function handleSessionCommand(sock, msg) {
+  const chatJid = msg.key.remoteJid;
+
+  if (!isOwnerMessage(sock, msg)) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Only the bot owner can run the session command.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+  if (!ownerJid) return;
+
+  const credsPath = path.join(AUTH_DIR, 'creds.json');
+  try {
+    const rawCreds = await fs.readFile(credsPath);
+    const base64 = rawCreds.toString('base64');
+
+    await sock.sendMessage(ownerJid, {
+      text: '*SESSION_BASE64*\nCopy the message below and paste it into your Koyeb `SESSION_BASE64` environment variable for permanent login across restarts (keep it private!).',
+    });
+    await sock.sendMessage(ownerJid, { text: base64 });
+
+    if (jidNormalizedUser(chatJid) !== ownerJid) {
+      await sock.sendMessage(
+        chatJid,
+        { text: 'Sent your `SESSION_BASE64` string to your private chat.' },
+        { quoted: msg }
+      );
+    }
+  } catch (err) {
+    console.error('[session] Failed to export creds.json:', err?.message || err);
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `Could not read session credentials: ${err?.message || 'Unknown error'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  }
+}
+
 async function startBot() {
   if (isShuttingDown) return;
 
+  await restoreSessionFromEnv();
   const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
   let version;
@@ -1719,6 +1791,9 @@ async function startBot() {
             break;
           case 'update':
             await handleUpdateCommand(sock, msg);
+            break;
+          case 'session':
+            await handleSessionCommand(sock, msg);
             break;
           case 'fb':
             await handleFacebookCommand(sock, msg, args);
