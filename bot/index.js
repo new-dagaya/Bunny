@@ -634,49 +634,8 @@ async function handleFacebookCommand(sock, msg, rawUrl) {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Instagram Video / Reels Downloader (.ig / .insta) — Local yt-dlp + ryzendesu fallback
+// 3. Instagram Video / Reels Downloader (.ig / .insta) — Vercel API + yt-dlp fallback
 // ---------------------------------------------------------------------------
-function extractInstagramItems(payload) {
-  const data = payload?.data ?? payload?.result ?? payload;
-  const rawList = Array.isArray(data)
-    ? data
-    : Array.isArray(data?.result)
-      ? data.result
-      : Array.isArray(data?.url)
-        ? data.url
-        : data && typeof data === 'object'
-          ? [data]
-          : [];
-
-  const items = [];
-  const seen = new Set();
-
-  for (const entry of rawList) {
-    let url = null;
-    let hintType = '';
-
-    if (typeof entry === 'string') {
-      url = entry;
-    } else if (entry && typeof entry === 'object') {
-      url =
-        entry.url ||
-        entry.download_url ||
-        entry.video_url ||
-        entry.image_url ||
-        entry.video ||
-        entry.link;
-      hintType = String(entry.type || '').toLowerCase();
-    }
-
-    if (isHttpUrl(url) && !seen.has(url)) {
-      seen.add(url);
-      items.push({ url, hintType });
-    }
-  }
-
-  return items;
-}
-
 async function handleInstagramCommand(sock, msg, rawUrl) {
   const chatJid = msg.key.remoteJid;
   const trimmedUrl = (rawUrl || '').trim();
@@ -694,7 +653,73 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
 
   await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-  // Primary: Local yt-dlp binary
+  // Primary: btch-downloader-api-green Vercel API
+  let apiError = null;
+  try {
+    const apiUrl = `https://btch-downloader-api-green.vercel.app/api/download/instagram?url=${encodeURIComponent(trimmedUrl)}`;
+    const res = await fetch(apiUrl, {
+      headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) throw new Error(`Instagram API returned HTTP ${res.status}`);
+
+    const json = await res.json();
+    if (!json?.success || !Array.isArray(json?.normalized?.media) || json.normalized.media.length === 0) {
+      throw new Error('No downloadable media found in Instagram API response.');
+    }
+
+    let sentCount = 0;
+    for (const item of json.normalized.media) {
+      const mediaUrl = item?.url;
+      if (!isHttpUrl(mediaUrl)) continue;
+
+      const media = await fetchMediaWithLimit(mediaUrl, MAX_VIDEO_BYTES, 60_000);
+      if (!media) continue;
+
+      const hintType = String(item?.type || item?.mediaType || item?.mimetype || item?.mimeType || '').toLowerCase();
+      const isVideo =
+        hintType.includes('video') ||
+        media.contentType.includes('video') ||
+        /\.mp4(\?|$)/i.test(mediaUrl);
+
+      const caption = sentCount === 0 ? 'Downloaded via Bunny Bot' : undefined;
+
+      if (isVideo) {
+        await sock.sendMessage(
+          chatJid,
+          {
+            video: media.buffer,
+            mimetype: 'video/mp4',
+            caption,
+          },
+          { quoted: msg }
+        );
+      } else {
+        await sock.sendMessage(
+          chatJid,
+          {
+            image: media.buffer,
+            mimetype: media.contentType.startsWith('image/') ? media.contentType : 'image/jpeg',
+            caption,
+          },
+          { quoted: msg }
+        );
+      }
+      sentCount += 1;
+    }
+
+    if (sentCount === 0) {
+      throw new Error('Failed to download any media items from Instagram API URLs.');
+    }
+
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+    return;
+  } catch (err) {
+    apiError = err;
+    console.warn('[ig] Vercel API failed, falling back to yt-dlp:', err?.message || err);
+  }
+
+  // Secondary fallback: Local yt-dlp binary
   try {
     const buffer = await downloadVideoWithYtDlp(trimmedUrl);
     await sock.sendMessage(
@@ -707,67 +732,8 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
       { quoted: msg }
     );
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
-    return;
   } catch (ytdlpErr) {
-    console.warn('[ig] yt-dlp failed, falling back to API:', ytdlpErr?.message || ytdlpErr);
-  }
-
-  // Fallback: ryzendesu API
-  try {
-    const fallbackEndpoint = `https://api.ryzendesu.vip/api/downloader/igdl?url=${encodeURIComponent(trimmedUrl)}`;
-    const res = await fetch(fallbackEndpoint, {
-      headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
-      signal: AbortSignal.timeout(25_000),
-    });
-    if (!res.ok) throw new Error(`Fallback API returned HTTP ${res.status}`);
-
-    const json = await res.json();
-    const items = extractInstagramItems(json);
-    if (items.length === 0) {
-      throw new Error('No downloadable media found in fallback API response.');
-    }
-
-    let sentCount = 0;
-    for (const item of items.slice(0, 5)) {
-      const media = await fetchMediaWithLimit(item.url, MAX_VIDEO_BYTES, 60_000);
-      if (!media) continue;
-
-      const isVideo =
-        media.contentType.includes('video') ||
-        item.hintType.includes('video') ||
-        /\.mp4(\?|$)/i.test(item.url);
-
-      if (isVideo) {
-        await sock.sendMessage(
-          chatJid,
-          {
-            video: media.buffer,
-            mimetype: 'video/mp4',
-            caption: sentCount === 0 ? 'Downloaded via Bunny Bot' : undefined,
-          },
-          { quoted: msg }
-        );
-      } else {
-        await sock.sendMessage(
-          chatJid,
-          {
-            image: media.buffer,
-            mimetype: media.contentType.startsWith('image/') ? media.contentType : 'image/jpeg',
-            caption: sentCount === 0 ? 'Downloaded via Bunny Bot' : undefined,
-          },
-          { quoted: msg }
-        );
-      }
-      sentCount += 1;
-    }
-
-    if (sentCount === 0) {
-      throw new Error('Failed to download media bytes from Instagram.');
-    }
-
-    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
-  } catch (err) {
-    console.error('[ig] Failed:', err?.message || err);
+    console.error('[ig] Failed (API + yt-dlp):', apiError?.message || apiError, '|', ytdlpErr?.message || ytdlpErr);
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
