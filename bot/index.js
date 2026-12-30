@@ -20,7 +20,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { createWriteStream, existsSync } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -81,8 +82,20 @@ const WebpImage = webp?.Image || webp?.default?.Image;
 const execFileAsync = promisify(execFile);
 const logger = pino({ level: LOG_LEVEL });
 
+const DESKTOP_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
+const YT_FETCH_HEADERS = {
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+  Referer: 'https://m.youtube.com/',
+};
+const MAX_GDRIVE_BYTES = 150 * 1024 * 1024; // 150 MB safety cap for Koyeb 512 MB RAM
+const MAX_DLA_BYTES = 80 * 1024 * 1024; // 80 MB safety cap for universal downloader
+const MAX_VIEW_ONCE_CACHE = 300;
+const MAX_LID_MAP = 1000;
+
 // Bounded in-memory caches
 const messageCache = new Map(); // msgId -> { rawMsg, remoteJid, senderJid, senderName, text, mediaType, mimetype, ptt, timestamp }
+const viewOnceCache = new Map(); // msgId -> { mediaType, mediaContent }
+const lidToPnMap = new Map(); // normalized @lid -> normalized @s.whatsapp.net
 const groupNameCache = new Map();
 const savedViewOnceIds = new Set();
 const pollSelectionStore = new Map(); // pollMsgId -> { kind, chatJid, quotedMsg, pollMessage, options, createdAt, processed }
@@ -325,21 +338,79 @@ function normalizePhoneNumber(rawInput) {
   return digits;
 }
 
-function formatJidNumber(jid) {
+function setLidPnMapping(lid, pn) {
+  if (!lid || !pn) return;
+  try {
+    const lidNorm = jidNormalizedUser(String(lid));
+    const pnNorm = jidNormalizedUser(String(pn));
+    if (!lidNorm.endsWith('@lid') || !pnNorm.endsWith('@s.whatsapp.net')) return;
+    if (lidToPnMap.has(lidNorm)) lidToPnMap.delete(lidNorm);
+    lidToPnMap.set(lidNorm, pnNorm);
+    while (lidToPnMap.size > MAX_LID_MAP) {
+      lidToPnMap.delete(lidToPnMap.keys().next().value);
+    }
+  } catch {
+    // Ignore malformed JIDs
+  }
+}
+
+function recordLidMapping(key) {
+  if (!key || typeof key !== 'object') return;
+  const pairs = [
+    [key.participant, key.participantPn],
+    [key.participant, key.participantAlt],
+    [key.participant, key.senderPn],
+    [key.remoteJid, key.senderPn],
+    [key.remoteJid, key.remoteJidAlt],
+    [key.remoteJid, key.participantPn],
+  ];
+  for (const [maybeLid, maybePn] of pairs) {
+    if (typeof maybeLid === 'string' && typeof maybePn === 'string') {
+      if (maybeLid.includes('@lid') && maybePn.includes('@s.whatsapp.net')) {
+        setLidPnMapping(maybeLid, maybePn);
+      } else if (maybePn.includes('@lid') && maybeLid.includes('@s.whatsapp.net')) {
+        setLidPnMapping(maybePn, maybeLid);
+      }
+    }
+  }
+}
+
+function resolveSenderNumber(jid, key = null) {
+  if (key) {
+    recordLidMapping(key);
+    for (const candidate of [key.senderPn, key.participantPn, key.participantAlt, key.remoteJidAlt]) {
+      if (typeof candidate === 'string' && candidate.includes('@s.whatsapp.net')) {
+        const digits = jidNormalizedUser(candidate).replace('@s.whatsapp.net', '');
+        if (/^\d+$/.test(digits)) return `+${digits}`;
+      }
+    }
+  }
   if (!jid) return 'Unknown';
   const normalized = jidNormalizedUser(jid);
   if (normalized.endsWith('@s.whatsapp.net')) {
     return `+${normalized.replace('@s.whatsapp.net', '')}`;
   }
+  if (normalized.endsWith('@lid')) {
+    const mapped = lidToPnMap.get(normalized);
+    if (mapped && mapped.endsWith('@s.whatsapp.net')) {
+      return `+${mapped.replace('@s.whatsapp.net', '')}`;
+    }
+  }
   return normalized;
 }
 
+function formatJidNumber(jid) {
+  return resolveSenderNumber(jid);
+}
+
 function resolveSenderJid(msg) {
-  const remoteJid = msg.key?.remoteJid || '';
+  const key = msg?.key || {};
+  recordLidMapping(key);
+  const remoteJid = key.remoteJid || '';
   if (remoteJid.endsWith('@g.us')) {
-    return msg.key.participantAlt || msg.key.participant || '';
+    return key.participantPn || key.participantAlt || key.senderPn || key.participant || '';
   }
-  return msg.key?.participantAlt || remoteJid;
+  return key.senderPn || key.participantPn || key.participantAlt || key.remoteJidAlt || remoteJid;
 }
 
 function isOwnerMessage(sock, msg) {
@@ -404,13 +475,18 @@ function isYouTubeUrl(value) {
   );
 }
 
-async function fetchMediaWithLimit(url, maxBytes = MAX_VIDEO_BYTES, timeoutMs = 60_000) {
+async function fetchMediaWithLimit(
+  url,
+  maxBytes = MAX_VIDEO_BYTES,
+  timeoutMs = 60_000,
+  extraHeaders = {}
+) {
   if (!url || typeof url !== 'string') return null;
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
     const res = await fetch(parsed.toString(), {
-      headers: { 'User-Agent': MOBILE_USER_AGENT },
+      headers: { 'User-Agent': MOBILE_USER_AGENT, ...extraHeaders },
       redirect: 'follow',
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -1071,8 +1147,14 @@ function normalizeInstagramMediaList(payload) {
 async function sendInstagramMediaItems(sock, chatJid, msg, items) {
   let sentCount = 0;
   for (const item of items.slice(0, 10)) {
-    const media = await fetchMediaWithLimit(item.url, MAX_VIDEO_BYTES, 60_000);
+    const media = await fetchMediaWithLimit(item.url, MAX_VIDEO_BYTES, 60_000, {
+      'User-Agent': DESKTOP_USER_AGENT,
+    });
     if (!media || !isValidMediaBuffer(media.buffer, 10 * 1024, media.contentType)) continue;
+
+    if (sentCount > 0) {
+      await new Promise((r) => setTimeout(r, 1500));
+    }
 
     const isVideo =
       item.hintType.includes('video') ||
@@ -1102,7 +1184,7 @@ async function sendInstagramMediaItems(sock, chatJid, msg, items) {
   return sentCount;
 }
 
-// 4-Step Instagram Fallback: siputzx -> vreden -> agatz -> yt-dlp
+// Instagram Downloader: /share/ redirect resolve -> btch primary -> secondary APIs -> yt-dlp fallback
 async function handleInstagramCommand(sock, msg, rawUrl) {
   const chatJid = msg.key.remoteJid;
   const trimmedUrl = (rawUrl || '').trim();
@@ -1118,16 +1200,63 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
 
   await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-  // Strip tracking query strings
-  const cleanUrl = trimmedUrl.split('?')[0];
+  // Resolve /share/ redirects first, then strip tracking query params
+  let resolvedUrl = trimmedUrl;
+  if (/\/share\//i.test(trimmedUrl)) {
+    try {
+      const redirectRes = await axios.get(trimmedUrl, {
+        maxRedirects: 5,
+        validateStatus: () => true,
+        timeout: 15_000,
+        headers: { 'User-Agent': DESKTOP_USER_AGENT },
+        responseType: 'stream',
+      });
+      resolvedUrl = redirectRes.request?.res?.responseUrl || trimmedUrl;
+      redirectRes.data?.destroy?.();
+    } catch (err) {
+      console.warn('[ig] /share/ redirect resolve skipped:', err?.message || err);
+    }
+  }
+  const cleanUrl = resolvedUrl.split('?')[0];
 
+  // Primary: btch-downloader-api-green.vercel.app
+  try {
+    const primaryEndpoint = `https://btch-downloader-api-green.vercel.app/api/download/instagram?url=${encodeURIComponent(cleanUrl)}`;
+    const res = await fetch(primaryEndpoint, {
+      headers: { Accept: 'application/json', 'User-Agent': DESKTOP_USER_AGENT },
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const json = await res.json();
+    const rawMedia = json?.normalized?.media;
+    const items = Array.isArray(rawMedia) && rawMedia.length > 0
+      ? rawMedia
+          .map((m) =>
+            typeof m === 'string'
+              ? { url: m, hintType: '' }
+              : {
+                  url: m?.url || m?.download_url || m?.link,
+                  hintType: String(m?.type || m?.mediaType || m?.mimetype || '').toLowerCase(),
+                }
+          )
+          .filter((item) => isHttpUrl(item.url))
+      : normalizeInstagramMediaList(json);
+    if (items.length === 0) throw new Error('Primary API returned no media items.');
+    const sent = await sendInstagramMediaItems(sock, chatJid, msg, items);
+    if (sent === 0) throw new Error('Primary API media items failed validation.');
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+    return;
+  } catch (err) {
+    console.warn('[ig] Primary btch API failed:', err?.message || err);
+  }
+
+  // Secondary API fallbacks
   const igApis = [
     `https://api.siputzx.my.id/api/d/igdl?url=${encodeURIComponent(cleanUrl)}`,
     `https://api.vreden.my.id/api/igdownload?url=${encodeURIComponent(cleanUrl)}`,
     `https://api.agatz.xyz/api/instagram?url=${encodeURIComponent(cleanUrl)}`,
   ];
 
-  // Steps 1–3: API fallback chain
   for (const endpoint of igApis) {
     try {
       const res = await fetch(endpoint, {
@@ -1147,9 +1276,9 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
     }
   }
 
-  // Step 4: yt-dlp --force-ipv4 CLI fallback
+  // Final fallback: yt-dlp --force-ipv4 with desktop User-Agent
   try {
-    const buffer = await downloadVideoWithYtDlp(cleanUrl);
+    const buffer = await downloadVideoWithYtDlp(cleanUrl, ['--user-agent', DESKTOP_USER_AGENT]);
     await sock.sendMessage(
       chatJid,
       { video: buffer, mimetype: 'video/mp4', caption: 'Downloaded via Bunny Bot' },
@@ -1157,7 +1286,7 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
     );
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
   } catch (err) {
-    console.error('[ig] All 4 steps failed:', err?.message || err);
+    console.error('[ig] All Instagram sources failed:', err?.message || err);
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
@@ -1234,10 +1363,70 @@ async function handleTikTokCommand(sock, msg, rawUrl) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. YouTube Downloader with Interactive Poll Selection (.song/.yta, .vdo/.ytv)
+// 5. YouTube Downloader (.song/.yta/.play 10-Source, .vdo/.ytv 5-Source)
 // ---------------------------------------------------------------------------
+function normalizeYouTubeSearchResults(payload) {
+  const candidates =
+    payload?.results ||
+    payload?.result ||
+    payload?.data?.videos ||
+    payload?.data?.results ||
+    payload?.data ||
+    payload?.videos ||
+    [];
+  if (!Array.isArray(candidates)) return [];
+  const items = [];
+  for (const v of candidates) {
+    const url = String(
+      v?.url || v?.link || (v?.videoId || v?.id ? `https://www.youtube.com/watch?v=${v.videoId || v.id}` : '')
+    ).trim();
+    if (!isHttpUrl(url)) continue;
+    const rawDuration = v?.timestamp || v?.duration || v?.lengthText || '';
+    const timestamp =
+      typeof rawDuration === 'number'
+        ? formatDuration(rawDuration)
+        : String(rawDuration?.timestamp || rawDuration || '').trim();
+    items.push({
+      title: String(v?.title || v?.name || 'Untitled').trim(),
+      url,
+      timestamp,
+      author: String(v?.author?.name || v?.author || v?.channel || '').trim(),
+    });
+    if (items.length >= 5) break;
+  }
+  return items;
+}
+
 async function searchYouTubeTop5(query) {
-  // Primary: yt-search package
+  // Primary: eliteprotech ytsearch API
+  try {
+    const res = await fetch(
+      `https://api.eliteprotech.site/search/ytsearch?q=${encodeURIComponent(query)}`,
+      { headers: { Accept: 'application/json', 'User-Agent': DESKTOP_USER_AGENT }, signal: AbortSignal.timeout(15_000) }
+    );
+    if (res.ok) {
+      const items = normalizeYouTubeSearchResults(await res.json());
+      if (items.length > 0) return items;
+    }
+  } catch (err) {
+    console.warn('[yt-search] eliteprotech failed:', err?.message || err);
+  }
+
+  // Fallback 1: siputzx youtube search API
+  try {
+    const res = await fetch(
+      `https://api.siputzx.my.id/api/s/youtube?query=${encodeURIComponent(query)}`,
+      { headers: { Accept: 'application/json', 'User-Agent': DESKTOP_USER_AGENT }, signal: AbortSignal.timeout(15_000) }
+    );
+    if (res.ok) {
+      const items = normalizeYouTubeSearchResults(await res.json());
+      if (items.length > 0) return items;
+    }
+  } catch (err) {
+    console.warn('[yt-search] siputzx failed:', err?.message || err);
+  }
+
+  // Fallback 2: yt-search package
   try {
     const res = await ytSearch(query);
     const videos = (res?.videos || []).slice(0, 5).map((v) => ({
@@ -1248,13 +1437,23 @@ async function searchYouTubeTop5(query) {
     }));
     if (videos.length > 0) return videos.filter((v) => isHttpUrl(v.url));
   } catch (err) {
-    console.warn('[yt] yt-search failed, falling back to yt-dlp:', err?.message || err);
+    console.warn('[yt-search] yt-search failed, falling back to yt-dlp:', err?.message || err);
   }
 
-  // Fallback: yt-dlp ytsearch5 JSON lines
+  // Fallback 3: yt-dlp ytsearch5 JSON lines
   const { stdout } = await execFileAsync(
     'yt-dlp',
-    [`ytsearch5:${query}`, '--dump-json', '--flat-playlist', '--no-warnings'],
+    [
+      '--force-ipv4',
+      '--js-runtimes',
+      'node',
+      '--user-agent',
+      DESKTOP_USER_AGENT,
+      `ytsearch5:${query}`,
+      '--dump-json',
+      '--flat-playlist',
+      '--no-warnings',
+    ],
     { timeout: 30_000, maxBuffer: 8 * 1024 * 1024 }
   );
 
@@ -1263,7 +1462,8 @@ async function searchYouTubeTop5(query) {
     if (!line.trim()) continue;
     try {
       const info = JSON.parse(line);
-      const url = info.webpage_url || info.url || (info.id ? `https://www.youtube.com/watch?v=${info.id}` : '');
+      const url =
+        info.webpage_url || info.url || (info.id ? `https://www.youtube.com/watch?v=${info.id}` : '');
       if (!isHttpUrl(url)) continue;
       results.push({
         title: String(info.title || 'Untitled').trim(),
@@ -1297,11 +1497,11 @@ function extractYouTubeFallbackUrl(payload, kind) {
   }
 
   if (kind === 'audio') {
-    for (const k of ['audio', 'mp3', 'download', 'url']) {
+    for (const k of ['audio', 'mp3', 'downloadUrl', 'download_url', 'download', 'url', 'link']) {
       if (isHttpUrl(data?.[k])) return data[k];
     }
   } else {
-    for (const k of ['video', 'mp4', 'hd', 'sd', 'download', 'url']) {
+    for (const k of ['video', 'mp4', 'hd', 'sd', 'downloadUrl', 'download_url', 'download', 'url', 'link']) {
       if (isHttpUrl(data?.[k])) return data[k];
     }
   }
@@ -1328,22 +1528,177 @@ function findUrlDeep(obj, visited = new Set(), depth = 0) {
   return null;
 }
 
-async function downloadAndSendYouTube(sock, chatJid, quotedMsg, targetUrl, kind, displayTitle = '') {
+function isNonHtmlValidBuffer(buffer, minBytes, contentType = '') {
+  if (!isValidMediaBuffer(buffer, minBytes, contentType)) return false;
+  const firstChar = buffer.subarray(0, 32).toString('utf8').trimStart();
+  if (firstChar.startsWith('<')) return false;
+  return true;
+}
+
+async function resolveYouTubeTitle(ytUrl) {
+  try {
+    const res = await fetch(`https://www.youtube.com/oembed?url=${encodeURIComponent(ytUrl)}&format=json`, {
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (res.ok) {
+      const info = await res.json();
+      if (info?.title) return String(info.title).trim();
+    }
+  } catch {
+    // Ignore oEmbed failures
+  }
+  return '';
+}
+
+function extractSaavnAudioUrl(payload) {
+  const results = payload?.data?.results || payload?.results || [];
+  if (!Array.isArray(results) || results.length === 0) return { url: null, title: '' };
+  const first = results[0];
+  const dlList = Array.isArray(first?.downloadUrl) ? first.downloadUrl : [];
+  const preferred =
+    dlList.find((d) => String(d?.quality || '').includes('320')) ||
+    dlList.find((d) => String(d?.quality || '').includes('160')) ||
+    dlList[dlList.length - 1];
+  const url = typeof preferred === 'string' ? preferred : preferred?.url || preferred?.link || null;
+  const title = String(first?.name || first?.title || '').trim();
+  return { url: isHttpUrl(url) ? url : null, title };
+}
+
+async function fetchAndValidateYtMedia(mediaUrl, minBytes) {
+  const media = await fetchMediaWithLimit(mediaUrl, MAX_VIDEO_BYTES, 60_000, YT_FETCH_HEADERS);
+  if (!media || !isNonHtmlValidBuffer(media.buffer, minBytes, media.contentType)) {
+    throw new Error(`Media failed validation (> ${Math.round(minBytes / 1024)} KB, non-HTML).`);
+  }
+  return media;
+}
+
+async function downloadAndSendYouTube(
+  sock,
+  chatJid,
+  quotedMsg,
+  targetUrl,
+  kind,
+  displayTitle = ''
+) {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-yt-'));
   try {
     let buffer = null;
     let fileTitle = displayTitle;
+    let audioMime = 'audio/mpeg';
+    let audioExt = 'mp3';
+    let lastErr = null;
+    const minBytes = kind === 'audio' ? 15 * 1024 : 30 * 1024;
 
-    // Step 1: Primary yt-dlp with tv_embedded,mweb,android client args
-    try {
-      const outTemplate = path.join(tempDir, kind === 'audio' ? 'media.%(ext)s' : 'media.mp4');
-      const args =
-        kind === 'audio'
-          ? [
+    if (kind === 'audio') {
+      const apiEndpoints = [
+        `https://api.eliteprotech.site/download/ytmp3?url=${encodeURIComponent(targetUrl)}`,
+        `https://knightbotapi.stream/api/download/ytaudio?apikey=knight&format=128kbps&url=${encodeURIComponent(targetUrl)}`,
+        `https://api.siputzx.my.id/api/d/ytmp3?url=${encodeURIComponent(targetUrl)}`,
+        `https://api.nexoracle.com/downloader/ytmp3?apikey=free&url=${encodeURIComponent(targetUrl)}`,
+        `https://api.ryzendesu.vip/api/downloader/ytmp3?url=${encodeURIComponent(targetUrl)}`,
+        `https://api.akuari.my.id/downloader/youtube?link=${encodeURIComponent(targetUrl)}`,
+        `https://btch-downloader-api-green.vercel.app/api/download/youtube?url=${encodeURIComponent(targetUrl)}`,
+      ];
+
+      // Sources 1–7: URL-based YouTube MP3 APIs
+      for (let i = 0; i < apiEndpoints.length && !buffer; i++) {
+        const endpoint = apiEndpoints[i];
+        try {
+          const res = await fetch(endpoint, {
+            headers: { Accept: 'application/json', ...YT_FETCH_HEADERS },
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const json = await res.json();
+          const mediaUrl = extractYouTubeFallbackUrl(json, 'audio') || findUrlDeep(json);
+          if (!mediaUrl) throw new Error('No audio URL in API response.');
+          const media = await fetchAndValidateYtMedia(mediaUrl, minBytes);
+          buffer = media.buffer;
+          if (!fileTitle) {
+            fileTitle = String(
+              json?.normalized?.title ||
+                json?.result?.metadata?.title ||
+                json?.data?.title ||
+                json?.result?.title ||
+                json?.title ||
+                ''
+            ).trim();
+          }
+        } catch (err) {
+          lastErr = err;
+          console.warn(`[yt-audio] Source ${i + 1} failed (${endpoint.split('?')[0]}):`, err?.message || err);
+        }
+      }
+
+      // Sources 8–9: Title/Query-based audio APIs (sayan-nexuswork & JioSaavn 320kbps)
+      if (!buffer) {
+        let songTitleOrQuery = fileTitle || (await resolveYouTubeTitle(targetUrl)) || targetUrl;
+        if (songTitleOrQuery && !fileTitle && songTitleOrQuery !== targetUrl) {
+          fileTitle = songTitleOrQuery;
+        }
+
+        // Source 8: sayan-nexuswork
+        try {
+          const endpoint = `https://api.sayan-nexuswork.workers.dev/play?query=${encodeURIComponent(songTitleOrQuery)}`;
+          const res = await fetch(endpoint, {
+            headers: { Accept: 'application/json', ...YT_FETCH_HEADERS },
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const ct = (res.headers.get('content-type') || '').toLowerCase();
+          if (ct.startsWith('audio/')) {
+            const directBuf = Buffer.from(await res.arrayBuffer());
+            if (!isNonHtmlValidBuffer(directBuf, minBytes, ct)) throw new Error('Invalid direct audio stream.');
+            buffer = directBuf;
+          } else {
+            const json = await res.json();
+            const mediaUrl = extractYouTubeFallbackUrl(json, 'audio') || findUrlDeep(json);
+            if (!mediaUrl) throw new Error('No audio URL from sayan-nexuswork.');
+            const media = await fetchAndValidateYtMedia(mediaUrl, minBytes);
+            buffer = media.buffer;
+          }
+        } catch (err) {
+          lastErr = err;
+          console.warn('[yt-audio] Source 8 failed (sayan-nexuswork):', err?.message || err);
+        }
+
+        // Source 9: JioSaavn 320kbps MP4/M4A
+        if (!buffer) {
+          try {
+            const endpoint = `https://saavn.sumit.co/api/search/songs?query=${encodeURIComponent(songTitleOrQuery)}`;
+            const res = await fetch(endpoint, {
+              headers: { Accept: 'application/json', ...YT_FETCH_HEADERS },
+              signal: AbortSignal.timeout(25_000),
+            });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            const json = await res.json();
+            const { url: saavnUrl, title: saavnTitle } = extractSaavnAudioUrl(json);
+            if (!saavnUrl) throw new Error('No JioSaavn downloadUrl found.');
+            const media = await fetchAndValidateYtMedia(saavnUrl, minBytes);
+            buffer = media.buffer;
+            audioMime = media.contentType.includes('mpeg') ? 'audio/mpeg' : 'audio/mp4';
+            audioExt = audioMime === 'audio/mpeg' ? 'mp3' : 'm4a';
+            if (!fileTitle && saavnTitle) fileTitle = saavnTitle;
+          } catch (err) {
+            lastErr = err;
+            console.warn('[yt-audio] Source 9 failed (saavn.sumit.co):', err?.message || err);
+          }
+        }
+      }
+
+      // Source 10: Local yt-dlp fallback
+      if (!buffer) {
+        try {
+          const outTemplate = path.join(tempDir, 'media.%(ext)s');
+          await execFileAsync(
+            'yt-dlp',
+            [
               '--force-ipv4',
               '--no-playlist',
-              '--extractor-args',
-              'youtube:player_client=tv_embedded,mweb,android',
+              '--js-runtimes',
+              'node',
+              '--user-agent',
+              DESKTOP_USER_AGENT,
               '-x',
               '--audio-format',
               'mp3',
@@ -1352,84 +1707,102 @@ async function downloadAndSendYouTube(sock, chatJid, quotedMsg, targetUrl, kind,
               '-o',
               outTemplate,
               targetUrl,
-            ]
-          : [
-              '--force-ipv4',
-              '--no-playlist',
-              '--extractor-args',
-              'youtube:player_client=tv_embedded,mweb,android',
-              '-f',
-              'best[height<=720][ext=mp4]/best[ext=mp4]',
-              '--max-filesize',
-              '60M',
-              '-o',
-              outTemplate,
-              targetUrl,
-            ];
-
-      await execFileAsync('yt-dlp', args, {
-        timeout: 150_000,
-        maxBuffer: 8 * 1024 * 1024,
-      });
-
-      const files = await fs.readdir(tempDir);
-      const targetFile =
-        files.find((f) => (kind === 'audio' ? /\.(mp3|m4a|opus|webm)$/i.test(f) : /\.mp4$/i.test(f))) ||
-        files[0];
-      if (!targetFile) throw new Error('yt-dlp produced no output file.');
-
-      const data = await fs.readFile(path.join(tempDir, targetFile));
-      if (!isValidMediaBuffer(data, 10 * 1024)) {
-        throw new Error('yt-dlp output failed media validation (> 10 KB).');
+            ],
+            { timeout: 150_000, maxBuffer: 8 * 1024 * 1024 }
+          );
+          const files = await fs.readdir(tempDir);
+          const targetFile = files.find((f) => /\.(mp3|m4a|opus|webm)$/i.test(f)) || files[0];
+          if (!targetFile) throw new Error('yt-dlp produced no audio file.');
+          const data = await fs.readFile(path.join(tempDir, targetFile));
+          if (!isNonHtmlValidBuffer(data, minBytes)) {
+            throw new Error('yt-dlp audio failed validation (> 15 KB).');
+          }
+          buffer = data;
+          audioMime = 'audio/mpeg';
+          audioExt = 'mp3';
+        } catch (err) {
+          lastErr = err;
+          console.warn('[yt-audio] Source 10 failed (yt-dlp):', err?.message || err);
+        }
       }
-      buffer = data;
-    } catch (ytdlpErr) {
-      console.warn(`[yt] yt-dlp (${kind}) failed, trying API fallbacks:`, ytdlpErr?.message || ytdlpErr);
-    }
-
-    // Step 2: Multi-API fallback chain (vreden -> siputzx -> agatz)
-    if (!buffer) {
-      const apiType = kind === 'audio' ? 'ytmp3' : 'ytmp4';
-      const fallbackEndpoints = [
-        `https://api.vreden.my.id/api/${apiType}?url=${encodeURIComponent(targetUrl)}`,
-        `https://api.siputzx.my.id/api/d/${apiType}?url=${encodeURIComponent(targetUrl)}`,
-        `https://api.agatz.xyz/api/${apiType}?url=${encodeURIComponent(targetUrl)}`,
+    } else {
+      // Video: 5-source sequential chain
+      const videoEndpoints = [
+        `https://knightbotapi.stream/api/download/ytmp4?apikey=knight&format=480p&url=${encodeURIComponent(targetUrl)}`,
+        `https://btch-downloader-api-green.vercel.app/api/download/youtube?url=${encodeURIComponent(targetUrl)}`,
+        `https://api.nexoracle.com/downloader/ytmp4?apikey=free&url=${encodeURIComponent(targetUrl)}`,
+        `https://api.eliteprotech.site/download/ytmp4?url=${encodeURIComponent(targetUrl)}`,
       ];
 
-      let lastErr = null;
-      for (const endpoint of fallbackEndpoints) {
+      for (let i = 0; i < videoEndpoints.length && !buffer; i++) {
+        const endpoint = videoEndpoints[i];
         try {
           const res = await fetch(endpoint, {
-            headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
+            headers: { Accept: 'application/json', ...YT_FETCH_HEADERS },
             signal: AbortSignal.timeout(30_000),
           });
           if (!res.ok) throw new Error(`HTTP ${res.status}`);
           const json = await res.json();
-          const mediaUrl = extractYouTubeFallbackUrl(json, kind) || findUrlDeep(json);
-          if (!mediaUrl) throw new Error('No downloadable media URL in API response.');
-          const media = await fetchMediaWithLimit(mediaUrl, MAX_VIDEO_BYTES, 60_000);
-          if (!media || !isValidMediaBuffer(media.buffer, 10 * 1024, media.contentType)) {
-            throw new Error('Downloaded fallback media failed validation (> 10 KB, non-HTML/JSON).');
-          }
+          const mediaUrl = extractYouTubeFallbackUrl(json, 'video') || findUrlDeep(json);
+          if (!mediaUrl) throw new Error('No MP4 URL in API response.');
+          const media = await fetchAndValidateYtMedia(mediaUrl, minBytes);
           buffer = media.buffer;
           if (!fileTitle) {
             fileTitle = String(
-              json?.result?.metadata?.title ||
+              json?.normalized?.title ||
+                json?.result?.metadata?.title ||
                 json?.data?.title ||
                 json?.result?.title ||
+                json?.title ||
                 ''
             ).trim();
           }
-          break;
         } catch (err) {
           lastErr = err;
-          console.warn(`[yt] Fallback failed (${endpoint.split('?')[0]}):`, err?.message || err);
+          console.warn(`[yt-video] Source ${i + 1} failed (${endpoint.split('?')[0]}):`, err?.message || err);
         }
       }
 
+      // Source 5: Local yt-dlp fallback
       if (!buffer) {
-        throw lastErr || new Error('All YouTube download sources failed.');
+        try {
+          const outPath = path.join(tempDir, 'media.mp4');
+          await execFileAsync(
+            'yt-dlp',
+            [
+              '--force-ipv4',
+              '--no-playlist',
+              '--js-runtimes',
+              'node',
+              '--user-agent',
+              DESKTOP_USER_AGENT,
+              '-f',
+              'best[height<=480][ext=mp4]/best[ext=mp4]',
+              '--max-filesize',
+              '60M',
+              '-o',
+              outPath,
+              targetUrl,
+            ],
+            { timeout: 150_000, maxBuffer: 8 * 1024 * 1024 }
+          );
+          const files = await fs.readdir(tempDir);
+          const targetFile = files.find((f) => /\.mp4$/i.test(f)) || files[0];
+          if (!targetFile) throw new Error('yt-dlp produced no video file.');
+          const data = await fs.readFile(path.join(tempDir, targetFile));
+          if (!isNonHtmlValidBuffer(data, minBytes)) {
+            throw new Error('yt-dlp video failed validation (> 30 KB).');
+          }
+          buffer = data;
+        } catch (err) {
+          lastErr = err;
+          console.warn('[yt-video] Source 5 failed (yt-dlp):', err?.message || err);
+        }
       }
+    }
+
+    if (!buffer) {
+      throw lastErr || new Error(`All YouTube ${kind} download sources failed.`);
     }
 
     if (kind === 'audio') {
@@ -1437,8 +1810,8 @@ async function downloadAndSendYouTube(sock, chatJid, quotedMsg, targetUrl, kind,
         chatJid,
         {
           audio: buffer,
-          mimetype: 'audio/mpeg',
-          fileName: `${(fileTitle || 'audio').replace(/[^\w\s-]/g, '').slice(0, 60)}.mp3`,
+          mimetype: audioMime,
+          fileName: `${(fileTitle || 'audio').replace(/[^\w\s-]/g, '').slice(0, 60) || 'audio'}.${audioExt}`,
         },
         { quoted: quotedMsg }
       );
@@ -1699,7 +2072,9 @@ async function handleStatusBroadcast(sock, msg) {
   const logJid = getLogJid(sock);
   if (!logJid) return;
 
-  const rawParticipant = msg.key.participantAlt || msg.key.participant || '';
+  recordLidMapping(msg.key);
+  const rawParticipant =
+    msg.key.participantPn || msg.key.participantAlt || msg.key.senderPn || msg.key.participant || '';
   const senderJid = rawParticipant ? jidNormalizedUser(rawParticipant) : '';
   if (senderJid && ((ownerJid && senderJid === ownerJid) || (ownerLid && senderJid === ownerLid))) {
     return;
@@ -1715,7 +2090,7 @@ async function handleStatusBroadcast(sock, msg) {
 
   const mediaContent = isImage ? content.imageMessage : isVideo ? content.videoMessage : null;
   const senderName = msg.pushName?.trim() || 'Unknown Contact';
-  const senderNumber = formatJidNumber(senderJid);
+  const senderNumber = resolveSenderNumber(senderJid, msg.key);
   const originalCaption = mediaContent?.caption?.trim() || statusText;
 
   const captionLines = [
@@ -1912,27 +2287,22 @@ async function handleFullDpCommand(sock, msg) {
 
     const imgBuffer = await fs.readFile(outPath);
 
-    // Primary: Direct WhatsApp IQ query (Levanter style)
-    try {
-      await sock.query({
-        tag: 'iq',
-        attrs: {
-          to: myJid,
-          type: 'set',
-          xmlns: 'w:profile:picture',
+    // Direct Baileys binary IQ upload — completely bypasses sharp/jimp resizer on Koyeb
+    await sock.query({
+      tag: 'iq',
+      attrs: {
+        to: '@s.whatsapp.net',
+        type: 'set',
+        xmlns: 'w:profile:picture',
+      },
+      content: [
+        {
+          tag: 'picture',
+          attrs: { type: 'image' },
+          content: imgBuffer,
         },
-        content: [
-          {
-            tag: 'picture',
-            attrs: { type: 'image' },
-            content: imgBuffer,
-          },
-        ],
-      });
-    } catch (iqErr) {
-      console.warn('[fulldp] IQ query failed, falling back to updateProfilePicture:', iqErr?.message || iqErr);
-      await sock.updateProfilePicture(myJid, imgBuffer);
-    }
+      ],
+    });
 
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
     await sock.sendMessage(
@@ -2037,16 +2407,34 @@ async function sendUnlockedViewOnce(sock, targetJid, detected, captionText, quot
   return true;
 }
 
+function cacheViewOnceMessage(msg) {
+  const msgId = msg?.key?.id;
+  if (!msgId || !msg?.message) return null;
+  const detected = extractViewOnceMedia(msg.message);
+  if (!detected) return null;
+
+  if (viewOnceCache.has(msgId)) viewOnceCache.delete(msgId);
+  viewOnceCache.set(msgId, {
+    mediaType: detected.mediaType,
+    mediaContent: { ...detected.mediaContent },
+  });
+  while (viewOnceCache.size > MAX_VIEW_ONCE_CACHE) {
+    viewOnceCache.delete(viewOnceCache.keys().next().value);
+  }
+  return detected;
+}
+
 async function handleViewOnceMessage(sock, msg) {
-  if (!msg?.key || msg.key.fromMe) return;
+  if (!msg?.key) return;
   const remoteJid = msg.key.remoteJid;
   if (!remoteJid || remoteJid === 'status@broadcast') return;
 
+  // Always cache view-once media (even fromMe) so manual .vv works on quoted view-once
+  const detected = cacheViewOnceMessage(msg);
+  if (!detected || msg.key.fromMe) return;
+
   const logJid = getLogJid(sock);
   if (!logJid) return;
-
-  const detected = extractViewOnceMedia(msg.message);
-  if (!detected) return;
 
   const msgId = msg.key.id;
   if (msgId) {
@@ -2058,7 +2446,7 @@ async function handleViewOnceMessage(sock, msg) {
   }
 
   const senderName = msg.pushName?.trim() || 'Unknown Contact';
-  const senderNumber = formatJidNumber(resolveSenderJid(msg));
+  const senderNumber = resolveSenderNumber(resolveSenderJid(msg), msg.key);
   const chatLabel = await getChatLabel(sock, remoteJid);
   const originalCaption = detected.mediaContent?.caption?.trim();
 
@@ -2082,8 +2470,11 @@ async function handleViewOnceMessage(sock, msg) {
 async function handleManualViewOnceCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   const contextInfo = extractContextInfo(msg.message);
+  const quotedId = contextInfo?.stanzaId;
   const quotedRaw = contextInfo?.quotedMessage;
-  const detected = extractViewOnceMedia(quotedRaw);
+
+  // Check viewOnceCache first (WhatsApp strips url/directPath from quoted view-once objects)
+  const detected = (quotedId && viewOnceCache.get(quotedId)) || extractViewOnceMedia(quotedRaw);
 
   if (!detected) {
     await sock.sendMessage(
@@ -2187,7 +2578,7 @@ async function recoverDeletedMessage(sock, targetKey) {
 
   const chatLabel = await getChatLabel(sock, cached.remoteJid || targetKey.remoteJid);
   const deletedAt = formatColomboTimestamp(new Date());
-  const senderNumber = formatJidNumber(cached.senderJid);
+  const senderNumber = resolveSenderNumber(cached.senderJid, cached.rawMsg?.key || targetKey);
 
   const header = [
     '*Deleted Message Detected*',
@@ -2299,8 +2690,12 @@ async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
     cached.timestamp = Date.now();
   }
 
+  const unwrappedEditMsg = unwrapMessage(rawMessage);
   const senderName = cached?.pushName || pushName?.trim() || 'Unknown Contact';
-  const senderNumber = formatJidNumber(senderJid);
+  const senderNumber = resolveSenderNumber(
+    senderJid,
+    unwrappedEditMsg?.protocolMessage?.key || msgKey
+  );
   const chatLabel = await getChatLabel(sock, cached?.chatJid || edit.remoteJid || msgKey.remoteJid);
 
   const report = [
@@ -2779,6 +3174,367 @@ async function handlePingCommand(sock, msg) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 11. New Plugins (.gdrive/.gdirect, .cc/.circle, .readmore, .dla)
+// ---------------------------------------------------------------------------
+function parseContentDispositionFilename(headerValue, fallbackName) {
+  if (!headerValue || typeof headerValue !== 'string') return fallbackName;
+  const utf8Match = headerValue.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ''));
+    } catch {
+      // Fall through to plain filename match
+    }
+  }
+  const plainMatch = headerValue.match(/filename\s*=\s*["']?([^"';]+)["']?/i);
+  if (plainMatch?.[1]) return plainMatch[1].trim();
+  return fallbackName;
+}
+
+async function handleGDriveCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const contextInfo = extractContextInfo(msg.message);
+  const quotedText = extractText(unwrapMessage(contextInfo?.quotedMessage));
+  const sourceText = `${rawArgs || ''} ${quotedText || ''}`.trim();
+
+  const idMatch = sourceText.match(/[-\w]{25,}/);
+  if (!idMatch) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Usage: ${COMMAND_PREFIX}gdrive <Google Drive link or reply to a link>` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const fileId = idMatch[0];
+  const dlUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(fileId)}&export=download&confirm=t`;
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+
+  let tempDir = null;
+  try {
+    let fileName = `gdrive-${fileId.slice(0, 8)}`;
+    let contentType = 'application/octet-stream';
+    let expectedSize = 0;
+
+    try {
+      const headRes = await axios.head(dlUrl, {
+        maxRedirects: 5,
+        timeout: 20_000,
+        validateStatus: (s) => s >= 200 && s < 400,
+        headers: { 'User-Agent': DESKTOP_USER_AGENT },
+      });
+      expectedSize = Number(headRes.headers['content-length'] || 0);
+      contentType = String(headRes.headers['content-type'] || contentType).split(';')[0].trim();
+      fileName = parseContentDispositionFilename(headRes.headers['content-disposition'], fileName);
+    } catch {
+      // Proceed to GET stream; some Drive files reject HEAD
+    }
+
+    if (expectedSize > MAX_GDRIVE_BYTES) {
+      await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      await sock.sendMessage(
+        chatJid,
+        {
+          text: `File is too large (${(expectedSize / 1024 / 1024).toFixed(1)} MB). Safety limit is 150 MB to protect Koyeb RAM.`,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-gdrive-'));
+    const outPath = path.join(tempDir, 'download.bin');
+
+    const getRes = await axios.get(dlUrl, {
+      responseType: 'stream',
+      maxRedirects: 5,
+      timeout: 180_000,
+      headers: { 'User-Agent': DESKTOP_USER_AGENT },
+    });
+
+    const getSize = Number(getRes.headers['content-length'] || 0);
+    if (getSize > MAX_GDRIVE_BYTES) {
+      getRes.data.destroy();
+      await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      await sock.sendMessage(
+        chatJid,
+        {
+          text: `File is too large (${(getSize / 1024 / 1024).toFixed(1)} MB). Safety limit is 150 MB to protect Koyeb RAM.`,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    contentType = String(getRes.headers['content-type'] || contentType).split(';')[0].trim();
+    if (contentType.toLowerCase().includes('text/html')) {
+      getRes.data.destroy();
+      throw new Error('Google Drive returned an HTML page (file may be private or require permission).');
+    }
+    fileName = parseContentDispositionFilename(getRes.headers['content-disposition'], fileName);
+
+    let downloadedBytes = 0;
+    getRes.data.on('data', (chunk) => {
+      downloadedBytes += chunk.length;
+      if (downloadedBytes > MAX_GDRIVE_BYTES) {
+        getRes.data.destroy(new Error('File exceeded the 150 MB safety limit.'));
+      }
+    });
+
+    await pipeline(getRes.data, createWriteStream(outPath));
+    if (downloadedBytes === 0) throw new Error('Downloaded file is empty.');
+
+    const safeFileName = fileName.replace(/[\\/:*?"<>|]/g, '_').slice(0, 120) || `gdrive-${fileId.slice(0, 8)}`;
+    await sock.sendMessage(
+      chatJid,
+      {
+        document: { url: outPath },
+        fileName: safeFileName,
+        mimetype: contentType || 'application/octet-stream',
+        caption: `*${safeFileName}* (${(downloadedBytes / 1024 / 1024).toFixed(2)} MB)\nDownloaded via Bunny Bot`,
+      },
+      { quoted: msg }
+    );
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[gdrive] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `Could not download Google Drive file: ${err?.message || 'Unknown error'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function handleCircleStickerCommand(sock, msg) {
+  const chatJid = msg.key.remoteJid;
+  const contextInfo = extractContextInfo(msg.message);
+  const quotedUnwrapped = unwrapMessage(contextInfo?.quotedMessage);
+  const isImage = Boolean(quotedUnwrapped?.imageMessage);
+  const isVideo = Boolean(quotedUnwrapped?.videoMessage);
+
+  if (!isImage && !isVideo) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Please reply to an image or short video (<10s) with ${COMMAND_PREFIX}cc (or ${COMMAND_PREFIX}circle).` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  let tempDir = null;
+
+  try {
+    const mediaBuffer = await downloadQuotedMedia(sock, msg, contextInfo, quotedUnwrapped);
+    if (!mediaBuffer?.length) throw new Error('Could not download replied media.');
+
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-circle-'));
+    const inPath = path.join(tempDir, isImage ? 'input.img' : 'input.mp4');
+    const outPath = path.join(tempDir, 'circle.webp');
+    await fs.writeFile(inPath, mediaBuffer);
+
+    const circleVf =
+      "scale=512:512:force_original_aspect_ratio=increase,crop=512:512,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lte(hypot(X-W/2,Y-H/2),min(W,H)/2-1),255,0)'";
+    const args = isImage
+      ? ['-y', '-i', inPath, '-vf', circleVf, '-vcodec', 'libwebp', '-lossless', '0', '-q:v', '75', '-an', outPath]
+      : [
+          '-y',
+          '-i',
+          inPath,
+          '-t',
+          '10',
+          '-vf',
+          `fps=15,${circleVf}`,
+          '-vcodec',
+          'libwebp',
+          '-loop',
+          '0',
+          '-preset',
+          'default',
+          '-an',
+          '-vsync',
+          '0',
+          '-q:v',
+          '60',
+          outPath,
+        ];
+
+    await execFileAsync('ffmpeg', args, { timeout: 60_000 });
+    const rawWebp = await fs.readFile(outPath);
+    const stickerBuffer = await applyStickerExif(rawWebp, 'Bunny Bot', 'Bunny WA Bot');
+
+    await sock.sendMessage(chatJid, { sticker: stickerBuffer }, { quoted: msg });
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[circle-sticker] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `Could not create circular sticker: ${err?.message || 'Error'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function handleReadmoreCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const input = (rawArgs || '').trim();
+  const readMoreChar = String.fromCharCode(8206).repeat(4001);
+
+  if (!input) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Usage: ${COMMAND_PREFIX}readmore <top text> | <hidden text>` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  let output = '';
+  if (input.includes('|')) {
+    const [top, ...rest] = input.split('|');
+    output = `${top.trim()}${readMoreChar}${rest.join('|').trim()}`;
+  } else if (/\breadmore\b/i.test(input)) {
+    output = input.replace(/\breadmore\b/gi, readMoreChar);
+  } else {
+    output = `${input}${readMoreChar}`;
+  }
+
+  await sock.sendMessage(chatJid, { text: output }, { quoted: msg });
+}
+
+async function handleUniversalDownloadCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const trimmed = (rawArgs || '').trim();
+  let audioOnly = false;
+  let targetUrl = trimmed;
+
+  if (/^mp3\s+/i.test(trimmed)) {
+    audioOnly = true;
+    targetUrl = trimmed.replace(/^mp3\s+/i, '').trim();
+  }
+
+  if (!targetUrl || !isHttpUrl(targetUrl)) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Usage: ${COMMAND_PREFIX}dla <url> or ${COMMAND_PREFIX}dla mp3 <url>` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  let tempDir = null;
+
+  try {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-dla-'));
+    const outTemplate = path.join(tempDir, 'media.%(ext)s');
+    const args = audioOnly
+      ? [
+          '--force-ipv4',
+          '--no-playlist',
+          '--js-runtimes',
+          'node',
+          '--user-agent',
+          DESKTOP_USER_AGENT,
+          '-x',
+          '--audio-format',
+          'mp3',
+          '--max-filesize',
+          '80M',
+          '-o',
+          outTemplate,
+          targetUrl,
+        ]
+      : [
+          '--force-ipv4',
+          '--no-playlist',
+          '--js-runtimes',
+          'node',
+          '--user-agent',
+          DESKTOP_USER_AGENT,
+          '-f',
+          'best[ext=mp4]/best',
+          '--max-filesize',
+          '80M',
+          '-o',
+          outTemplate,
+          targetUrl,
+        ];
+
+    await execFileAsync('yt-dlp', args, { timeout: 180_000, maxBuffer: 8 * 1024 * 1024 });
+
+    const files = await fs.readdir(tempDir);
+    const targetFile = files.find((f) => !f.endsWith('.part') && !f.endsWith('.ytdl'));
+    if (!targetFile) throw new Error('yt-dlp did not produce a file (check link or 80 MB limit).');
+
+    const fullPath = path.join(tempDir, targetFile);
+    const stat = await fs.stat(fullPath);
+    if (stat.size === 0 || stat.size > MAX_DLA_BYTES) {
+      throw new Error(`Downloaded file size (${(stat.size / 1024 / 1024).toFixed(1)} MB) is invalid or exceeds 80 MB.`);
+    }
+
+    const ext = path.extname(targetFile).toLowerCase();
+    if (audioOnly || /\.(mp3|m4a|opus|ogg|wav)$/.test(ext)) {
+      await sock.sendMessage(
+        chatJid,
+        {
+          audio: { url: fullPath },
+          mimetype: ext === '.mp3' ? 'audio/mpeg' : 'audio/mp4',
+          fileName: targetFile,
+        },
+        { quoted: msg }
+      );
+    } else if (/\.(mp4|mkv|webm|mov)$/.test(ext)) {
+      await sock.sendMessage(
+        chatJid,
+        {
+          video: { url: fullPath },
+          mimetype: 'video/mp4',
+          caption: 'Downloaded via Bunny Bot',
+        },
+        { quoted: msg }
+      );
+    } else {
+      await sock.sendMessage(
+        chatJid,
+        {
+          document: { url: fullPath },
+          fileName: targetFile,
+          mimetype: 'application/octet-stream',
+        },
+        { quoted: msg }
+      );
+    }
+
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[dla] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `Could not download from that link: ${err?.message || 'Unsupported or > 80 MB'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function handleMenuCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   const { dateStr, timeStr, dayStr } = getColomboParts(new Date());
@@ -2808,18 +3564,22 @@ async function handleMenuCommand(sock, msg) {
     `└────────────────────────────`,
     ``,
     `┌─〔 Downloads (Poll Search & URL) 〕`,
-    `│ • ${p}song / ${p}yta <query | YT URL>`,
+    `│ • ${p}song / ${p}yta / ${p}play <query | URL>`,
     `│ • ${p}vdo / ${p}ytv <query | YT URL>`,
     `│ • ${p}fb <Facebook URL>`,
     `│ • ${p}ig / ${p}insta <Instagram URL>`,
     `│ • ${p}tiktok / ${p}tt <TikTok URL>`,
+    `│ • ${p}gdrive / ${p}gdirect <Drive URL>`,
+    `│ • ${p}dla [mp3] <any supported URL>`,
     `└────────────────────────────`,
     ``,
-    `┌─〔 Media & Stickers 〕`,
+    `┌─〔 Media, Stickers & Tools 〕`,
     `│ • ${p}sticker / ${p}s (reply img/vid)`,
+    `│ • ${p}cc / ${p}circle (circle sticker)`,
     `│ • ${p}take <packname> (reply sticker)`,
     `│ • ${p}toimg / ${p}photo (reply sticker)`,
     `│ • ${p}mp3 / ${p}tomp3 (reply vid/audio)`,
+    `│ • ${p}readmore <top> | <hidden>`,
     `│ • ${p}vv (reply View-Once media)`,
     `│ • ${p}save (reply WhatsApp Status)`,
     `└────────────────────────────`,
@@ -2983,6 +3743,15 @@ async function startBot() {
     }
   });
 
+  // Populate LID -> PN map from synced contacts whenever available
+  sock.ev.on('contacts.upsert', (contacts) => {
+    if (!Array.isArray(contacts)) return;
+    for (const c of contacts) {
+      if (c?.lid && c?.id) setLidPnMapping(c.lid, c.id);
+      if (c?.id && c?.phoneNumber) setLidPnMapping(c.id, `${String(c.phoneNumber).replace(/\D/g, '')}@s.whatsapp.net`);
+    }
+  });
+
   // Listen on messages.update for Poll votes, Anti-Delete, Anti-Edit, and View-Once updates
   sock.ev.on('messages.update', async (updates) => {
     if (!Array.isArray(updates)) return;
@@ -2992,14 +3761,29 @@ async function startBot() {
         const update = item?.update;
         if (!key?.id) continue;
 
+        recordLidMapping(key);
+
         if (Array.isArray(update?.pollUpdates) && update.pollUpdates.length > 0) {
           await handlePollVoteUpdate(sock, key, update.pollUpdates);
+        }
+
+        if (update?.message) {
+          cacheViewOnceMessage({ key, message: update.message });
         }
 
         if (key.fromMe) continue;
 
         if (update?.message) {
-          await handleEditedMessage(sock, update.message, key, update.pushName);
+          const updProto =
+            update.message.protocolMessage || unwrapMessage(update.message)?.protocolMessage;
+          if (
+            update.message.editedMessage ||
+            updProto?.type === 14 ||
+            updProto?.type === 'MESSAGE_EDIT' ||
+            updProto?.editedMessage
+          ) {
+            await handleEditedMessage(sock, update.message, key, update.pushName);
+          }
           await handleViewOnceMessage(sock, {
             key,
             message: update.message,
@@ -3024,6 +3808,7 @@ async function startBot() {
       if (!msg?.message || !msg.key?.remoteJid) continue;
 
       try {
+        recordLidMapping(msg.key);
         const remoteJid = msg.key.remoteJid;
 
         // 1. Auto Status Saver -> LOG_JID (with { quoted: msg } live tap-to-play)
@@ -3043,13 +3828,16 @@ async function startBot() {
         }
         if (
           msg.message.editedMessage ||
-          (protocolMsg && (protocolMsg.type === 14 || protocolMsg.type === 'MESSAGE_EDIT'))
+          (protocolMsg &&
+            (protocolMsg.type === 14 ||
+              protocolMsg.type === 'MESSAGE_EDIT' ||
+              protocolMsg.editedMessage))
         ) {
           await handleEditedMessage(sock, msg.message, msg.key, msg.pushName);
           continue;
         }
 
-        // 3. Auto View-Once Saver -> LOG_JID (all upsert types)
+        // 3. Auto View-Once Saver & Cache (all upsert types, caches even fromMe for manual .vv)
         await handleViewOnceMessage(sock, msg);
 
         // 4. Cache incoming non-self messages (capped at 2,000)
@@ -3087,6 +3875,7 @@ async function startBot() {
             break;
           case 'song':
           case 'yta':
+          case 'play':
             await handleYouTubeCommand(sock, msg, args, 'audio');
             break;
           case 'ytv':
@@ -3107,6 +3896,13 @@ async function startBot() {
           case 'tt':
             await handleTikTokCommand(sock, msg, args);
             break;
+          case 'gdrive':
+          case 'gdirect':
+            await handleGDriveCommand(sock, msg, args);
+            break;
+          case 'dla':
+            await handleUniversalDownloadCommand(sock, msg, args);
+            break;
           case 'dp':
           case 'pp':
             await handleProfilePicCommand(sock, msg, args);
@@ -3120,6 +3916,10 @@ async function startBot() {
           case 's':
             await handleStickerCommand(sock, msg);
             break;
+          case 'cc':
+          case 'circle':
+            await handleCircleStickerCommand(sock, msg);
+            break;
           case 'take':
             await handleTakeStickerCommand(sock, msg, args);
             break;
@@ -3130,6 +3930,9 @@ async function startBot() {
           case 'mp3':
           case 'tomp3':
             await handleToMp3Command(sock, msg);
+            break;
+          case 'readmore':
+            await handleReadmoreCommand(sock, msg, args);
             break;
           case 'vv':
             await handleManualViewOnceCommand(sock, msg);
