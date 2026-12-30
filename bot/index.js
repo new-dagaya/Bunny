@@ -15,6 +15,7 @@ import pino from 'pino';
 import qrcode from 'qrcode-terminal';
 import webp from 'node-webpmux';
 import ytSearch from 'yt-search';
+import axios from 'axios';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
@@ -54,9 +55,17 @@ const MAX_VIDEO_BYTES = 60 * 1024 * 1024; // 60 MB limit to protect 512 MB RAM
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB image safety limit
 const MAX_MESSAGE_CACHE = 2000; // Bounded store for Anti-Delete & Anti-Edit
 const MAX_POLL_CACHE = 100;
+const MAX_STATUS_POLL_CACHE = 200;
 const POLL_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
 const TEMP_MAX_AGE_MS = 30 * 60 * 1000; // 30 minutes
+const RESOURCE_CHECK_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+const ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
+const HIGH_USAGE_THRESHOLD_PCT = 85;
+const RESTART_POLL_OPTION = '🔄 Restart Bot Now';
+const STATUS_OPT_SEEN = '👁️ Seen (Mark as Viewed)';
+const STATUS_OPT_DOWNLOAD = '📥 Download to Gallery';
+const STATUS_OPT_DELETE = '🗑️ Delete for Everyone';
 const CLEANUP_EXTS = new Set([
   '.mp4',
   '.mp3',
@@ -77,11 +86,14 @@ const messageCache = new Map(); // msgId -> { rawMsg, remoteJid, senderJid, send
 const groupNameCache = new Map();
 const savedViewOnceIds = new Set();
 const pollSelectionStore = new Map(); // pollMsgId -> { kind, chatJid, quotedMsg, pollMessage, options, createdAt, processed }
+const statusPollStore = new Map(); // pollMsgId -> { statusKey, forwardedMsgKey, pollMsgKey, pollMessage, logJid, mediaBuffer, mimetype, caption, mediaType, completedActions, createdAt }
+const restartPollStore = new Map(); // pollMsgId -> { pollMessage, logJid, createdAt, processed }
 const antiLinkGroups = new Set();
 
 let activeSocket = null;
 let isConnected = false;
 let hasSentStartupNotification = false;
+let lastResourceAlertAt = 0;
 let reconnectAttempts = 0;
 let reconnectTimer = null;
 let isShuttingDown = false;
@@ -612,8 +624,108 @@ async function handleUpdateCommand(sock, msg) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. System Monitor Command (.sys / .status — Owner Only)
+// 2. Decorated System Monitor (.sys / .status) & Auto High-Usage Alert Poll
 // ---------------------------------------------------------------------------
+function buildProgressBar(percent, blocks = 10) {
+  const clamped = Math.max(0, Math.min(100, Number(percent) || 0));
+  const filled = Math.round((clamped / 100) * blocks);
+  return '█'.repeat(filled) + '░'.repeat(blocks - filled);
+}
+
+async function getTmpDiskStats() {
+  try {
+    const { stdout } = await execFileAsync('df', ['-h', '/tmp'], { timeout: 5000 });
+    const lines = stdout.trim().split('\n');
+    if (lines.length >= 2) {
+      const cols = lines[1].trim().split(/\s+/);
+      if (cols.length >= 5) {
+        const pct = Math.max(0, Math.min(100, parseInt(cols[4], 10) || 0));
+        return { total: cols[1], used: cols[2], avail: cols[3], percent: pct, ok: true };
+      }
+    }
+  } catch {
+    // df unavailable
+  }
+  return { total: 'N/A', used: 'N/A', avail: 'N/A', percent: 0, ok: false };
+}
+
+async function purgeAllTmpFiles() {
+  try {
+    const entries = await fs.readdir('/tmp', { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join('/tmp', entry.name);
+      try {
+        if (entry.isDirectory() && entry.name.startsWith('bunny-')) {
+          await fs.rm(fullPath, { recursive: true, force: true });
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase();
+          if (CLEANUP_EXTS.has(ext) || entry.name.startsWith('bunny-')) {
+            await fs.unlink(fullPath);
+          }
+        }
+      } catch {
+        // Skip locked/system files in /tmp
+      }
+    }
+  } catch (err) {
+    console.warn('[cleanup] Could not purge /tmp:', err?.message || err);
+  }
+}
+
+async function checkResourceUsageAndAlert() {
+  if (!activeSocket || !isConnected || isShuttingDown) return;
+  const sock = activeSocket;
+  const logJid = getLogJid(sock);
+  if (!logJid) return;
+
+  const rssBytes = process.memoryUsage().rss;
+  const ramPct = Math.round((rssBytes / (512 * 1024 * 1024)) * 100);
+  const ramUsedMb = (rssBytes / 1024 / 1024).toFixed(1);
+  const disk = await getTmpDiskStats();
+
+  const isRamHigh = ramPct > HIGH_USAGE_THRESHOLD_PCT;
+  const isDiskHigh = disk.ok && disk.percent > HIGH_USAGE_THRESHOLD_PCT;
+  if (!isRamHigh && !isDiskHigh) return;
+
+  if (Date.now() - lastResourceAlertAt < ALERT_COOLDOWN_MS) return;
+  lastResourceAlertAt = Date.now();
+
+  try {
+    const warning = [
+      '⚠️ *High Resource Usage Detected!*',
+      `🧠 *RAM:* ${ramUsedMb} / 512 MB (${ramPct}%)`,
+      `💾 *Disk (/tmp):* ${disk.used} / ${disk.total} (${disk.percent}%)`,
+    ].join('\n');
+
+    await sock.sendMessage(logJid, { text: warning });
+    const pollMsg = await sock.sendMessage(logJid, {
+      poll: {
+        name: '⚠️ High Storage/RAM Alert! Tap below to clean & restart:',
+        values: [RESTART_POLL_OPTION],
+        selectableCount: 1,
+      },
+    });
+
+    if (pollMsg?.key?.id) {
+      while (restartPollStore.size >= 20) {
+        restartPollStore.delete(restartPollStore.keys().next().value);
+      }
+      restartPollStore.set(pollMsg.key.id, {
+        pollMessage: pollMsg.message,
+        logJid,
+        createdAt: Date.now(),
+        processed: false,
+      });
+    }
+  } catch (err) {
+    console.error('[monitor] Failed to send high-usage alert:', err?.message || err);
+  }
+}
+
+setInterval(() => {
+  checkResourceUsageAndAlert().catch((err) => console.error('[monitor] Error:', err?.message || err));
+}, RESOURCE_CHECK_INTERVAL_MS).unref();
+
 async function handleSysCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   if (!isOwnerMessage(sock, msg)) {
@@ -625,35 +737,29 @@ async function handleSysCommand(sock, msg) {
     return;
   }
 
-  const rssMb = (process.memoryUsage().rss / 1024 / 1024).toFixed(1);
-  const heapMb = (process.memoryUsage().heapUsed / 1024 / 1024).toFixed(1);
-  let diskLine = 'Unavailable';
-
-  try {
-    const { stdout } = await execFileAsync('df', ['-h', '/tmp'], { timeout: 5000 });
-    const lines = stdout.trim().split('\n');
-    if (lines.length >= 2) {
-      const cols = lines[1].trim().split(/\s+/);
-      if (cols.length >= 5) {
-        diskLine = `${cols[2]} used / ${cols[1]} total (${cols[4]} full, ${cols[3]} free)`;
-      } else {
-        diskLine = lines[1].trim();
-      }
-    }
-  } catch {
-    diskLine = 'df unavailable';
-  }
-
+  const rssBytes = process.memoryUsage().rss;
+  const rssMb = (rssBytes / 1024 / 1024).toFixed(1);
+  const ramPercent = Math.min(100, Math.round((rssBytes / (512 * 1024 * 1024)) * 100));
+  const disk = await getTmpDiskStats();
   const logJid = getLogJid(sock) || 'Not connected';
+
   const report = [
-    '*System Status — Bunny WA Bot*',
-    `• Uptime: ${formatUptime(process.uptime())}`,
-    `• RAM (RSS): ${rssMb} MB / 512 MB (Heap: ${heapMb} MB)`,
-    `• Disk (/tmp): ${diskLine}`,
-    `• Active LOG_JID: ${logJid}`,
-    `• Msg Cache: ${messageCache.size} / ${MAX_MESSAGE_CACHE}`,
-    `• Anti-Link Groups: ${antiLinkGroups.size}`,
-    `• Time (${TIMEZONE}): ${formatColomboTimestamp(new Date())}`,
+    '╭━━〔 🤖 *BUNNY WA BOT — SYSTEM* 〕━━╮',
+    '┃',
+    `┃ ⏱️ *Uptime:* ${formatUptime(process.uptime())}`,
+    '┃',
+    `┃ 🧠 *RAM Usage:* ${rssMb} MB / 512 MB`,
+    `┃ 📊 [${buildProgressBar(ramPercent)}] ${ramPercent}%`,
+    '┃',
+    `┃ 💾 *Disk (/tmp):* ${disk.used} / ${disk.total}`,
+    `┃ 📊 [${buildProgressBar(disk.percent)}] ${disk.percent}%`,
+    '┃',
+    `┃ 📩 *Log JID:* ${logJid}`,
+    `┃ 🗂️ *Msg Cache:* ${messageCache.size} / ${MAX_MESSAGE_CACHE}`,
+    `┃ 🛡️ *Anti-Link Groups:* ${antiLinkGroups.size}`,
+    `┃ 🕒 *Time:* ${formatColomboTimestamp(new Date())}`,
+    '┃',
+    '╰━━━━━━━━━━━━━━━━━━━━━━━━━━━━╯',
   ].join('\n');
 
   await sock.sendMessage(chatJid, { text: report }, { quoted: msg });
@@ -730,19 +836,54 @@ async function handleSessionCommand(sock, msg) {
 // ---------------------------------------------------------------------------
 // 4. Local yt-dlp Helper & Facebook / Instagram / TikTok Downloaders
 // ---------------------------------------------------------------------------
-async function downloadVideoWithYtDlp(url) {
+function isValidMediaBuffer(buffer, minBytes = 10 * 1024, contentType = '') {
+  if (!Buffer.isBuffer(buffer) || buffer.length < minBytes || buffer.length > MAX_VIDEO_BYTES) {
+    return false;
+  }
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain')) {
+    return false;
+  }
+  const head = buffer.subarray(0, 64).toString('utf8').trimStart();
+  if (
+    head.startsWith('<!DOCTYPE') ||
+    head.startsWith('<html') ||
+    head.startsWith('{') ||
+    head.startsWith('[')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+async function downloadVideoWithYtDlp(url, extraArgs = []) {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-ytdlp-'));
   const outPath = path.join(tempDir, 'video.mp4');
   try {
     await execFileAsync(
       'yt-dlp',
-      ['-f', 'best[ext=mp4]/best', '--max-filesize', '50M', '--no-playlist', '-o', outPath, url],
+      [
+        '--force-ipv4',
+        ...extraArgs,
+        '-f',
+        'best[ext=mp4]/best',
+        '--max-filesize',
+        '60M',
+        '--no-playlist',
+        '-o',
+        outPath,
+        url,
+      ],
       { timeout: 120_000, maxBuffer: 8 * 1024 * 1024 }
     );
 
-    const buffer = await fs.readFile(outPath);
-    if (!buffer || buffer.length === 0) throw new Error('yt-dlp produced an empty MP4 file.');
-    if (buffer.length > MAX_VIDEO_BYTES) throw new Error('Video exceeds the 60 MB limit.');
+    const files = await fs.readdir(tempDir);
+    const targetFile = files.find((f) => /\.mp4$/i.test(f)) || files[0];
+    if (!targetFile) throw new Error('yt-dlp produced no output file.');
+    const buffer = await fs.readFile(path.join(tempDir, targetFile));
+    if (!isValidMediaBuffer(buffer, 10 * 1024)) {
+      throw new Error('yt-dlp output failed media validation.');
+    }
     return buffer;
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
@@ -769,14 +910,21 @@ function extractFacebookVideoUrl(payload) {
     for (const [key, score] of [
       ['hd', 4],
       ['hd_url', 4],
+      ['HD', 4],
       ['url', 3],
       ['sd', 2],
       ['sd_url', 2],
+      ['SD', 2],
       ['download', 2],
       ['video', 2],
     ]) {
       const u = data[key];
       if (isHttpUrl(u)) candidates.push({ url: u, score });
+    }
+    if (Array.isArray(data.url)) {
+      for (const item of data.url) {
+        if (isHttpUrl(item?.url)) candidates.push({ url: item.url, score: 3 });
+      }
     }
   }
 
@@ -784,6 +932,7 @@ function extractFacebookVideoUrl(payload) {
   return candidates[0]?.url || null;
 }
 
+// 4-Step Facebook Downloader: redirect resolve -> siputzx -> vreden -> agatz -> yt-dlp
 async function handleFacebookCommand(sock, msg, rawUrl) {
   const chatJid = msg.key.remoteJid;
   const trimmedUrl = (rawUrl || '').trim();
@@ -791,7 +940,7 @@ async function handleFacebookCommand(sock, msg, rawUrl) {
   if (!trimmedUrl || !/(facebook\.com|fb\.watch|fb\.gg)/i.test(trimmedUrl)) {
     await sock.sendMessage(
       chatJid,
-      { text: `Usage: ${COMMAND_PREFIX}fb <public Facebook video/reel URL>` },
+      { text: `Usage: ${COMMAND_PREFIX}fb <public Facebook video/reel/share URL>` },
       { quoted: msg }
     );
     return;
@@ -799,42 +948,74 @@ async function handleFacebookCommand(sock, msg, rawUrl) {
 
   await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
+  // Resolve redirects for story.php, share/, fb.watch, and reel/ links
+  let resolvedUrl = trimmedUrl;
   try {
-    const buffer = await downloadVideoWithYtDlp(trimmedUrl);
+    const redirectRes = await axios.get(trimmedUrl, {
+      maxRedirects: 5,
+      validateStatus: () => true,
+      timeout: 15_000,
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
+      responseType: 'stream',
+    });
+    resolvedUrl = redirectRes.request?.res?.responseUrl || trimmedUrl;
+    redirectRes.data?.destroy?.();
+  } catch (err) {
+    console.warn('[fb] Redirect resolution skipped:', err?.message || err);
+  }
+
+  const fbApis = [
+    `https://api.siputzx.my.id/api/d/fbdl?url=${encodeURIComponent(resolvedUrl)}`,
+    `https://api.vreden.my.id/api/fbdl?url=${encodeURIComponent(resolvedUrl)}`,
+    `https://api.agatz.xyz/api/facebook?url=${encodeURIComponent(resolvedUrl)}`,
+  ];
+
+  // Steps 1–3: API fallback chain
+  for (const endpoint of fbApis) {
+    try {
+      const res = await fetch(endpoint, {
+        headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const videoUrl = extractFacebookVideoUrl(json);
+      if (!videoUrl) throw new Error('No MP4 URL in response.');
+
+      const media = await fetchMediaWithLimit(videoUrl, MAX_VIDEO_BYTES, 60_000);
+      if (!media || !isValidMediaBuffer(media.buffer, 20 * 1024, media.contentType)) {
+        throw new Error('Downloaded video failed validation (> 20 KB MP4).');
+      }
+
+      await sock.sendMessage(
+        chatJid,
+        { video: media.buffer, mimetype: 'video/mp4', caption: 'Downloaded via Bunny Bot' },
+        { quoted: msg }
+      );
+      await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+      return;
+    } catch (err) {
+      console.warn(`[fb] API failed (${endpoint.split('?')[0]}):`, err?.message || err);
+    }
+  }
+
+  // Step 4: yt-dlp CLI fallback with desktop User-Agent
+  try {
+    const buffer = await downloadVideoWithYtDlp(resolvedUrl, [
+      '--user-agent',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+    ]);
+    if (!isValidMediaBuffer(buffer, 20 * 1024)) {
+      throw new Error('yt-dlp FB output smaller than 20 KB.');
+    }
     await sock.sendMessage(
       chatJid,
       { video: buffer, mimetype: 'video/mp4', caption: 'Downloaded via Bunny Bot' },
       { quoted: msg }
     );
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
-    return;
-  } catch (ytdlpErr) {
-    console.warn('[fb] yt-dlp failed, falling back to API:', ytdlpErr?.message || ytdlpErr);
-  }
-
-  try {
-    const res = await fetch(
-      `https://api.ryzendesu.vip/api/downloader/fbdl?url=${encodeURIComponent(trimmedUrl)}`,
-      {
-        headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
-        signal: AbortSignal.timeout(25_000),
-      }
-    );
-    if (!res.ok) throw new Error(`Fallback API returned HTTP ${res.status}`);
-    const json = await res.json();
-    const videoUrl = extractFacebookVideoUrl(json);
-    if (!videoUrl) throw new Error('No downloadable MP4 URL found.');
-    const media = await fetchMediaWithLimit(videoUrl, MAX_VIDEO_BYTES, 60_000);
-    if (!media) throw new Error('Failed to fetch MP4 bytes.');
-
-    await sock.sendMessage(
-      chatJid,
-      { video: media.buffer, mimetype: 'video/mp4', caption: 'Downloaded via Bunny Bot' },
-      { quoted: msg }
-    );
-    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
   } catch (err) {
-    console.error('[fb] Failed:', err?.message || err);
+    console.error('[fb] All 4 steps failed:', err?.message || err);
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
@@ -846,10 +1027,25 @@ async function handleFacebookCommand(sock, msg, rawUrl) {
   }
 }
 
-function normalizeInstagramMediaList(rawList) {
+function normalizeInstagramMediaList(payload) {
+  const data = payload?.data ?? payload?.result ?? payload;
+  const rawList = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.result)
+        ? data.result
+        : Array.isArray(data?.url)
+          ? data.url
+          : Array.isArray(data?.media)
+            ? data.media
+            : data && typeof data === 'object'
+              ? [data]
+              : [];
+
   const items = [];
   const seen = new Set();
-  for (const entry of rawList || []) {
+  for (const entry of rawList) {
     let url = null;
     let hintType = '';
     if (typeof entry === 'string') {
@@ -876,7 +1072,7 @@ async function sendInstagramMediaItems(sock, chatJid, msg, items) {
   let sentCount = 0;
   for (const item of items.slice(0, 10)) {
     const media = await fetchMediaWithLimit(item.url, MAX_VIDEO_BYTES, 60_000);
-    if (!media) continue;
+    if (!media || !isValidMediaBuffer(media.buffer, 10 * 1024, media.contentType)) continue;
 
     const isVideo =
       item.hintType.includes('video') ||
@@ -906,7 +1102,7 @@ async function sendInstagramMediaItems(sock, chatJid, msg, items) {
   return sentCount;
 }
 
-// 3-Tier Instagram Fallback: (1) btch Vercel -> (2) siputzx -> (3) yt-dlp
+// 4-Step Instagram Fallback: siputzx -> vreden -> agatz -> yt-dlp
 async function handleInstagramCommand(sock, msg, rawUrl) {
   const chatJid = msg.key.remoteJid;
   const trimmedUrl = (rawUrl || '').trim();
@@ -922,62 +1118,38 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
 
   await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-  // Tier 1: btch-downloader-api-green.vercel.app
-  try {
-    const res = await fetch(
-      `https://btch-downloader-api-green.vercel.app/api/download/instagram?url=${encodeURIComponent(trimmedUrl)}`,
-      {
+  // Strip tracking query strings
+  const cleanUrl = trimmedUrl.split('?')[0];
+
+  const igApis = [
+    `https://api.siputzx.my.id/api/d/igdl?url=${encodeURIComponent(cleanUrl)}`,
+    `https://api.vreden.my.id/api/igdownload?url=${encodeURIComponent(cleanUrl)}`,
+    `https://api.agatz.xyz/api/instagram?url=${encodeURIComponent(cleanUrl)}`,
+  ];
+
+  // Steps 1–3: API fallback chain
+  for (const endpoint of igApis) {
+    try {
+      const res = await fetch(endpoint, {
         headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
         signal: AbortSignal.timeout(25_000),
-      }
-    );
-    if (!res.ok) throw new Error(`Tier 1 HTTP ${res.status}`);
-    const json = await res.json();
-    const rawList = json?.success && Array.isArray(json?.normalized?.media) ? json.normalized.media : [];
-    const items = normalizeInstagramMediaList(rawList);
-    if (items.length === 0) throw new Error('Tier 1 returned no media.');
-    const sent = await sendInstagramMediaItems(sock, chatJid, msg, items);
-    if (sent === 0) throw new Error('Tier 1 media download failed.');
-    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
-    return;
-  } catch (err) {
-    console.warn('[ig] Tier 1 (btch) failed:', err?.message || err);
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const items = normalizeInstagramMediaList(json);
+      if (items.length === 0) throw new Error('API returned no media items.');
+      const sent = await sendInstagramMediaItems(sock, chatJid, msg, items);
+      if (sent === 0) throw new Error('All media items failed > 10 KB validation.');
+      await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+      return;
+    } catch (err) {
+      console.warn(`[ig] API failed (${endpoint.split('?')[0]}):`, err?.message || err);
+    }
   }
 
-  // Tier 2: api.siputzx.my.id
+  // Step 4: yt-dlp --force-ipv4 CLI fallback
   try {
-    const res = await fetch(
-      `https://api.siputzx.my.id/api/d/igdl?url=${encodeURIComponent(trimmedUrl)}`,
-      {
-        headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
-        signal: AbortSignal.timeout(25_000),
-      }
-    );
-    if (!res.ok) throw new Error(`Tier 2 HTTP ${res.status}`);
-    const json = await res.json();
-    const data = json?.data ?? json?.result ?? json;
-    const rawList = Array.isArray(data)
-      ? data
-      : Array.isArray(data?.result)
-        ? data.result
-        : Array.isArray(data?.url)
-          ? data.url
-          : data && typeof data === 'object'
-            ? [data]
-            : [];
-    const items = normalizeInstagramMediaList(rawList);
-    if (items.length === 0) throw new Error('Tier 2 returned no media.');
-    const sent = await sendInstagramMediaItems(sock, chatJid, msg, items);
-    if (sent === 0) throw new Error('Tier 2 media download failed.');
-    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
-    return;
-  } catch (err) {
-    console.warn('[ig] Tier 2 (siputzx) failed:', err?.message || err);
-  }
-
-  // Tier 3: Local yt-dlp CLI fallback
-  try {
-    const buffer = await downloadVideoWithYtDlp(trimmedUrl);
+    const buffer = await downloadVideoWithYtDlp(cleanUrl);
     await sock.sendMessage(
       chatJid,
       { video: buffer, mimetype: 'video/mp4', caption: 'Downloaded via Bunny Bot' },
@@ -985,7 +1157,7 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
     );
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
   } catch (err) {
-    console.error('[ig] All 3 tiers failed:', err?.message || err);
+    console.error('[ig] All 4 steps failed:', err?.message || err);
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
@@ -1136,44 +1308,60 @@ function extractYouTubeFallbackUrl(payload, kind) {
   return null;
 }
 
+function findUrlDeep(obj, visited = new Set(), depth = 0) {
+  if (!obj || depth > 5) return null;
+  if (typeof obj === 'string') {
+    return isHttpUrl(obj) && !/youtube\.com|youtu\.be|googlevideo\.com\/videoplayback\?expire=0/i.test(obj)
+      ? obj
+      : null;
+  }
+  if (typeof obj !== 'object' || visited.has(obj)) return null;
+  visited.add(obj);
+  for (const key of ['downloadUrl', 'download_url', 'dl', 'url', 'link', 'audio', 'video', 'mp3', 'mp4']) {
+    const found = findUrlDeep(obj[key], visited, depth + 1);
+    if (found) return found;
+  }
+  for (const key of ['download', 'result', 'data', 'normalized']) {
+    const found = findUrlDeep(obj[key], visited, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
 async function downloadAndSendYouTube(sock, chatJid, quotedMsg, targetUrl, kind, displayTitle = '') {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-yt-'));
   try {
     let buffer = null;
     let fileTitle = displayTitle;
 
-    // Primary: Local yt-dlp with android,web extractor args
+    // Step 1: Primary yt-dlp with tv_embedded,mweb,android client args
     try {
       const outTemplate = path.join(tempDir, kind === 'audio' ? 'media.%(ext)s' : 'media.mp4');
       const args =
         kind === 'audio'
           ? [
-              '--extractor-args',
-              'youtube:player_client=android,web',
+              '--force-ipv4',
               '--no-playlist',
-              '--max-filesize',
-              '60M',
-              '-f',
-              'bestaudio/best',
+              '--extractor-args',
+              'youtube:player_client=tv_embedded,mweb,android',
               '-x',
               '--audio-format',
               'mp3',
-              '--audio-quality',
-              '0',
+              '--max-filesize',
+              '60M',
               '-o',
               outTemplate,
               targetUrl,
             ]
           : [
-              '--extractor-args',
-              'youtube:player_client=android,web',
+              '--force-ipv4',
               '--no-playlist',
+              '--extractor-args',
+              'youtube:player_client=tv_embedded,mweb,android',
+              '-f',
+              'best[height<=720][ext=mp4]/best[ext=mp4]',
               '--max-filesize',
               '60M',
-              '-f',
-              'best[ext=mp4][filesize<60M]/bestvideo[ext=mp4][height<=720]+bestaudio[ext=m4a]/best[ext=mp4]/best',
-              '--merge-output-format',
-              'mp4',
               '-o',
               outTemplate,
               targetUrl,
@@ -1185,36 +1373,62 @@ async function downloadAndSendYouTube(sock, chatJid, quotedMsg, targetUrl, kind,
       });
 
       const files = await fs.readdir(tempDir);
-      const targetFile = files.find((f) =>
-        kind === 'audio' ? /\.(mp3|m4a|opus|webm)$/i.test(f) : /\.mp4$/i.test(f)
-      ) || files[0];
+      const targetFile =
+        files.find((f) => (kind === 'audio' ? /\.(mp3|m4a|opus|webm)$/i.test(f) : /\.mp4$/i.test(f))) ||
+        files[0];
       if (!targetFile) throw new Error('yt-dlp produced no output file.');
 
       const data = await fs.readFile(path.join(tempDir, targetFile));
-      if (!data.length || data.length > MAX_VIDEO_BYTES) {
-        throw new Error('Downloaded file is empty or exceeds the 60 MB limit.');
+      if (!isValidMediaBuffer(data, 10 * 1024)) {
+        throw new Error('yt-dlp output failed media validation (> 10 KB).');
       }
       buffer = data;
     } catch (ytdlpErr) {
-      console.warn(`[yt] yt-dlp (${kind}) failed, trying API fallback:`, ytdlpErr?.message || ytdlpErr);
+      console.warn(`[yt] yt-dlp (${kind}) failed, trying API fallbacks:`, ytdlpErr?.message || ytdlpErr);
     }
 
-    // Fallback: btch-downloader-api-green.vercel.app
+    // Step 2: Multi-API fallback chain (vreden -> siputzx -> agatz)
     if (!buffer) {
-      const apiUrl = `https://btch-downloader-api-green.vercel.app/api/download/youtube?url=${encodeURIComponent(targetUrl)}`;
-      const res = await fetch(apiUrl, {
-        headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
-        signal: AbortSignal.timeout(30_000),
-      });
-      if (!res.ok) throw new Error(`YouTube fallback API HTTP ${res.status}`);
-      const json = await res.json();
-      const mediaUrl = extractYouTubeFallbackUrl(json, kind);
-      if (!mediaUrl) throw new Error('No downloadable YouTube link returned by fallback API.');
-      const media = await fetchMediaWithLimit(mediaUrl, MAX_VIDEO_BYTES, 60_000);
-      if (!media) throw new Error('Fallback YouTube media download failed or exceeded 60 MB.');
-      buffer = media.buffer;
-      if (!fileTitle) {
-        fileTitle = String(json?.normalized?.title || json?.data?.title || '').trim();
+      const apiType = kind === 'audio' ? 'ytmp3' : 'ytmp4';
+      const fallbackEndpoints = [
+        `https://api.vreden.my.id/api/${apiType}?url=${encodeURIComponent(targetUrl)}`,
+        `https://api.siputzx.my.id/api/d/${apiType}?url=${encodeURIComponent(targetUrl)}`,
+        `https://api.agatz.xyz/api/${apiType}?url=${encodeURIComponent(targetUrl)}`,
+      ];
+
+      let lastErr = null;
+      for (const endpoint of fallbackEndpoints) {
+        try {
+          const res = await fetch(endpoint, {
+            headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const json = await res.json();
+          const mediaUrl = extractYouTubeFallbackUrl(json, kind) || findUrlDeep(json);
+          if (!mediaUrl) throw new Error('No downloadable media URL in API response.');
+          const media = await fetchMediaWithLimit(mediaUrl, MAX_VIDEO_BYTES, 60_000);
+          if (!media || !isValidMediaBuffer(media.buffer, 10 * 1024, media.contentType)) {
+            throw new Error('Downloaded fallback media failed validation (> 10 KB, non-HTML/JSON).');
+          }
+          buffer = media.buffer;
+          if (!fileTitle) {
+            fileTitle = String(
+              json?.result?.metadata?.title ||
+                json?.data?.title ||
+                json?.result?.title ||
+                ''
+            ).trim();
+          }
+          break;
+        } catch (err) {
+          lastErr = err;
+          console.warn(`[yt] Fallback failed (${endpoint.split('?')[0]}):`, err?.message || err);
+        }
+      }
+
+      if (!buffer) {
+        throw lastErr || new Error('All YouTube download sources failed.');
       }
     }
 
@@ -1337,6 +1551,102 @@ async function handleYouTubeCommand(sock, msg, rawArgs, kind) {
 }
 
 async function handlePollVoteUpdate(sock, key, pollUpdates) {
+  // 1. High Storage/RAM Alert "Restart Bot Now" Poll
+  const restartEntry = restartPollStore.get(key?.id);
+  if (restartEntry && !restartEntry.processed) {
+    try {
+      const aggregated = getAggregateVotesInPollMessage({
+        message: restartEntry.pollMessage,
+        pollUpdates,
+      });
+      const restartVote = aggregated.find(
+        (entry) => entry.name === RESTART_POLL_OPTION && Array.isArray(entry.voters) && entry.voters.length > 0
+      );
+      if (restartVote) {
+        restartEntry.processed = true;
+        restartPollStore.delete(key.id);
+        await purgeAllTmpFiles();
+        await sock
+          .sendMessage(restartEntry.logJid, {
+            text: '🔄 Cleaning disk & restarting Bunny WA Bot...',
+          })
+          .catch(() => {});
+        setTimeout(() => {
+          try {
+            activeSocket?.end?.(undefined);
+          } catch {
+            // Ignore close errors
+          }
+          server.close(() => process.exit(0));
+          setTimeout(() => process.exit(0), 2000).unref();
+        }, 600);
+      }
+    } catch (err) {
+      console.error('[monitor] Restart poll error:', err?.message || err);
+    }
+    return;
+  }
+
+  // 2. Interactive Multi-Action Poll for Auto-Saved Statuses (Seen / Download / Delete)
+  const statusEntry = statusPollStore.get(key?.id);
+  if (statusEntry) {
+    try {
+      const aggregated = getAggregateVotesInPollMessage({
+        message: statusEntry.pollMessage,
+        pollUpdates,
+      });
+
+      for (const vote of aggregated) {
+        if (!Array.isArray(vote.voters) || vote.voters.length === 0) continue;
+        if (statusEntry.completedActions.has(vote.name)) continue;
+        statusEntry.completedActions.add(vote.name);
+
+        if (vote.name === STATUS_OPT_SEEN) {
+          await sock.readMessages([statusEntry.statusKey]);
+          await sock.sendMessage(statusEntry.logJid, {
+            text: '👁️ Status marked as Seen!',
+          });
+        } else if (vote.name === STATUS_OPT_DOWNLOAD) {
+          if (statusEntry.mediaType === 'image' && statusEntry.mediaBuffer) {
+            await sock.sendMessage(statusEntry.logJid, {
+              image: statusEntry.mediaBuffer,
+              mimetype: statusEntry.mimetype || 'image/jpeg',
+              fileName: `status-${Date.now()}.jpg`,
+              viewOnce: false,
+              caption: statusEntry.caption || undefined,
+            });
+          } else if (statusEntry.mediaType === 'video' && statusEntry.mediaBuffer) {
+            await sock.sendMessage(statusEntry.logJid, {
+              video: statusEntry.mediaBuffer,
+              mimetype: statusEntry.mimetype || 'video/mp4',
+              fileName: `status-${Date.now()}.mp4`,
+              viewOnce: false,
+              caption: statusEntry.caption || undefined,
+            });
+          } else if (statusEntry.caption) {
+            await sock.sendMessage(statusEntry.logJid, { text: statusEntry.caption });
+          }
+          await sock.sendMessage(statusEntry.logJid, {
+            text: '📥 Saved to Gallery!',
+          });
+        } else if (vote.name === STATUS_OPT_DELETE) {
+          if (statusEntry.forwardedMsgKey) {
+            await sock.sendMessage(statusEntry.logJid, { delete: statusEntry.forwardedMsgKey }).catch(() => {});
+          }
+          if (statusEntry.pollMsgKey) {
+            await sock.sendMessage(statusEntry.logJid, { delete: statusEntry.pollMsgKey }).catch(() => {});
+          }
+          statusPollStore.delete(key.id);
+          break;
+        }
+      }
+    } catch (err) {
+      console.error('[status-poll] Action error:', err?.message || err);
+    }
+    return;
+  }
+
+  // 3. YouTube Top-5 Search Selection Poll
   const pollEntry = pollSelectionStore.get(key?.id);
   if (!pollEntry || pollEntry.processed) return;
 
@@ -1379,7 +1689,7 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
 }
 
 // ---------------------------------------------------------------------------
-// 6. Auto Status Saver (to LOG_JID with { quoted: msg } live tap-to-play)
+// 6. Auto Status Saver with Interactive Multi-Action Poll (Seen/Download/Delete)
 // ---------------------------------------------------------------------------
 async function handleStatusBroadcast(sock, msg) {
   if (msg.key.fromMe) return;
@@ -1400,12 +1710,13 @@ async function handleStatusBroadcast(sock, msg) {
 
   const isImage = Boolean(content.imageMessage);
   const isVideo = Boolean(content.videoMessage);
-  if (!isImage && !isVideo) return;
+  const statusText = !isImage && !isVideo ? extractText(content) : '';
+  if (!isImage && !isVideo && !statusText) return;
 
-  const mediaContent = isImage ? content.imageMessage : content.videoMessage;
+  const mediaContent = isImage ? content.imageMessage : isVideo ? content.videoMessage : null;
   const senderName = msg.pushName?.trim() || 'Unknown Contact';
   const senderNumber = formatJidNumber(senderJid);
-  const originalCaption = mediaContent?.caption?.trim();
+  const originalCaption = mediaContent?.caption?.trim() || statusText;
 
   const captionLines = [
     '*Saved Status Update*',
@@ -1413,25 +1724,66 @@ async function handleStatusBroadcast(sock, msg) {
     `Number: ${senderNumber}`,
   ];
   if (originalCaption) captionLines.push('', originalCaption);
+  const fullCaption = captionLines.join('\n');
 
   try {
-    const buffer = await downloadMediaMessage(
-      msg,
-      'buffer',
-      {},
-      { logger, reuploadRequest: sock.updateMediaMessage }
-    );
-    if (!buffer || buffer.length === 0) return;
+    let buffer = null;
+    let mimetype = '';
+    let mediaType = 'text';
+    let forwardedMsg = null;
 
-    await sock.sendMessage(
-      logJid,
-      isImage
-        ? { image: buffer, caption: captionLines.join('\n'), mimetype: mediaContent?.mimetype || 'image/jpeg' }
-        : { video: buffer, caption: captionLines.join('\n'), mimetype: mediaContent?.mimetype || 'video/mp4' },
-      { quoted: msg }
-    );
+    if (isImage || isVideo) {
+      buffer = await downloadMediaMessage(
+        msg,
+        'buffer',
+        {},
+        { logger, reuploadRequest: sock.updateMediaMessage }
+      );
+      if (!buffer || buffer.length === 0) return;
 
-    console.log(`[status] Saved ${isImage ? 'image' : 'video'} status from ${senderName} (${senderNumber})`);
+      mediaType = isImage ? 'image' : 'video';
+      mimetype = mediaContent?.mimetype || (isImage ? 'image/jpeg' : 'video/mp4');
+
+      forwardedMsg = await sock.sendMessage(
+        logJid,
+        isImage
+          ? { image: buffer, caption: fullCaption, mimetype }
+          : { video: buffer, caption: fullCaption, mimetype },
+        { quoted: msg }
+      );
+    } else {
+      forwardedMsg = await sock.sendMessage(logJid, { text: fullCaption }, { quoted: msg });
+    }
+
+    // Do NOT mark as read automatically; send interactive multi-select Poll (selectableCount: 3)
+    const pollSent = await sock.sendMessage(logJid, {
+      poll: {
+        name: `Status from ${senderName}`,
+        values: [STATUS_OPT_SEEN, STATUS_OPT_DOWNLOAD, STATUS_OPT_DELETE],
+        selectableCount: 3,
+      },
+    });
+
+    if (pollSent?.key?.id) {
+      while (statusPollStore.size >= MAX_STATUS_POLL_CACHE) {
+        statusPollStore.delete(statusPollStore.keys().next().value);
+      }
+      statusPollStore.set(pollSent.key.id, {
+        statusKey: msg.key,
+        forwardedMsgKey: forwardedMsg?.key || null,
+        pollMsgKey: pollSent.key,
+        pollMessage: pollSent.message,
+        logJid,
+        mediaBuffer: buffer,
+        mimetype,
+        caption: originalCaption || '',
+        mediaType,
+        completedActions: new Set(),
+        createdAt: Date.now(),
+      });
+    }
+
+    console.log(`[status] Saved ${mediaType} status from ${senderName} (${senderNumber}) with action poll.`);
   } catch (err) {
     console.error(`[status] Failed from ${senderNumber}:`, err?.message || err);
   }
@@ -2537,6 +2889,8 @@ async function startBot() {
     syncFullHistory: false,
     generateHighQualityLinkPreview: false,
     getMessage: async (key) =>
+      restartPollStore.get(key?.id)?.pollMessage ||
+      statusPollStore.get(key?.id)?.pollMessage ||
       pollSelectionStore.get(key?.id)?.pollMessage ||
       messageCache.get(key?.id)?.rawMsg?.message ||
       undefined,
