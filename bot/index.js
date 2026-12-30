@@ -3,6 +3,7 @@ import express from 'express';
 import makeWASocket, {
   Browsers,
   DisconnectReason,
+  downloadContentFromMessage,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   jidNormalizedUser,
@@ -31,9 +32,14 @@ const LOG_JID = '94767694857@s.whatsapp.net';
 const LOG_LEVEL = process.env.LOG_LEVEL || 'silent';
 const TIMEZONE = 'Asia/Colombo';
 
+const GITHUB_COMMIT_API_URL =
+  process.env.UPDATE_COMMIT_API_URL ||
+  'https://api.github.com/repos/new-dagaya/Bunny/commits/main';
 const GITHUB_UPDATE_ZIP_URL =
   process.env.UPDATE_ZIP_URL ||
   'https://github.com/new-dagaya/Bunny/archive/refs/heads/main.zip';
+const LAST_COMMIT_FILE = path.resolve('last_commit.txt');
+const RESTART_PENDING_FILE = path.resolve('restart_pending.json');
 const TIKTOK_API_URL = process.env.TIKTOK_API_URL || 'https://www.tikwm.com/api/';
 const MOBILE_USER_AGENT =
   'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.6778.135 Mobile Safari/537.36';
@@ -351,7 +357,9 @@ async function copyUpdatedFiles(sourceDir, targetDir) {
         topSegment === AUTH_DIR_NAME ||
         topSegment === 'node_modules' ||
         topSegment === '.env' ||
-        topSegment === '.git'
+        topSegment === '.git' ||
+        topSegment === 'last_commit.txt' ||
+        topSegment === 'restart_pending.json'
       ) {
         return false;
       }
@@ -383,13 +391,57 @@ async function handleUpdateCommand(sock, msg) {
 
   isUpdating = true;
   let tempDir = null;
+  let previousSha = null;
+  let wroteCommitMarkers = false;
 
   try {
+    // 1. Check latest commit SHA on GitHub before downloading anything
+    const commitRes = await fetch(GITHUB_COMMIT_API_URL, {
+      headers: {
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'Bunny-WA-Bot',
+      },
+      signal: AbortSignal.timeout(20_000),
+    });
+
+    if (!commitRes.ok) {
+      throw new Error(`GitHub commit check failed (HTTP ${commitRes.status}).`);
+    }
+
+    const data = await commitRes.json();
+    const latestSha = String(data?.sha || '').trim();
+    const commitMessage = String(data?.commit?.message || 'No commit message').trim();
+
+    if (!latestSha) {
+      throw new Error('Could not read latest commit SHA from GitHub.');
+    }
+
+    if (existsSync(LAST_COMMIT_FILE)) {
+      previousSha = (await fs.readFile(LAST_COMMIT_FILE, 'utf8')).trim();
+    }
+
+    if (previousSha && previousSha === latestSha) {
+      isUpdating = false;
+      await sock.sendMessage(
+        chatJid,
+        { text: '✅ *Already Up to Date!* No new updates found on GitHub.' },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    // 2. New update found — notify, save SHA & restart marker
     await sock.sendMessage(
       chatJid,
-      { text: '🔄 Updating bot from GitHub (`new-dagaya/Bunny`)...' },
+      {
+        text: `🔄 *New Update Found!* Downloading and restarting...\n\nCommit: ${commitMessage}`,
+      },
       { quoted: msg }
     );
+
+    await fs.writeFile(LAST_COMMIT_FILE, latestSha, 'utf8');
+    await fs.writeFile(RESTART_PENDING_FILE, JSON.stringify({ chatJid }), 'utf8');
+    wroteCommitMarkers = true;
 
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-update-'));
     const zipPath = path.join(tempDir, 'main.zip');
@@ -427,7 +479,7 @@ async function handleUpdateCommand(sock, msg) {
       ? botSubDir
       : path.join(extractDir, repoRootName);
 
-    // Copy updated files into cwd while strictly preserving auth_info / .env / node_modules
+    // Copy updated files into cwd while preserving auth_info, last_commit.txt & restart_pending.json
     await copyUpdatedFiles(sourceDir, process.cwd());
 
     console.log(`[update] Copied files from ${sourceDir} into ${process.cwd()}`);
@@ -437,12 +489,6 @@ async function handleUpdateCommand(sock, msg) {
       timeout: 180_000,
       maxBuffer: 8 * 1024 * 1024,
     });
-
-    await sock.sendMessage(
-      chatJid,
-      { text: '✅ Update complete! Restarting bot now...' },
-      { quoted: msg }
-    );
 
     console.log('[update] Update complete. Exiting for automatic restart...');
     setTimeout(() => {
@@ -456,6 +502,14 @@ async function handleUpdateCommand(sock, msg) {
     }, 800);
   } catch (err) {
     isUpdating = false;
+    if (wroteCommitMarkers) {
+      await fs.rm(RESTART_PENDING_FILE, { force: true }).catch(() => {});
+      if (previousSha) {
+        await fs.writeFile(LAST_COMMIT_FILE, previousSha, 'utf8').catch(() => {});
+      } else {
+        await fs.rm(LAST_COMMIT_FILE, { force: true }).catch(() => {});
+      }
+    }
     console.error('[update] Failed:', err?.message || err);
     await sock
       .sendMessage(
@@ -1283,43 +1337,41 @@ async function recoverDeletedMessage(sock, targetKey) {
 }
 
 // ---------------------------------------------------------------------------
-// 10. Auto View-Once Saver (recursive deep scan for all WhatsApp clients)
+// 10. Auto View-Once Saver (recursive unwrap + downloadContentFromMessage)
 // ---------------------------------------------------------------------------
-const VIEW_ONCE_WRAPPERS = new Set([
+const VIEW_ONCE_ONLY_WRAPPERS = new Set([
   'viewOnceMessage',
   'viewOnceMessageV2',
   'viewOnceMessageV2Extension',
 ]);
-const VIEW_ONCE_MEDIA_KEYS = {
-  imageMessage: 'image',
-  videoMessage: 'video',
-  audioMessage: 'audio',
-};
+const UNWRAP_VIEW_ONCE_CONTAINERS = [
+  'viewOnceMessage',
+  'viewOnceMessageV2',
+  'viewOnceMessageV2Extension',
+  'ephemeralMessage',
+  'deviceSentMessage',
+];
 
-function findViewOnceMedia(obj, insideViewOnce = false, visited = new Set(), depth = 0) {
-  if (!obj || typeof obj !== 'object' || depth > 8 || visited.has(obj)) return null;
-  visited.add(obj);
+function extractViewOnceMedia(message, wasViewOnceWrapped = false, depth = 0) {
+  if (!message || typeof message !== 'object' || depth > 10) return null;
 
-  // Check direct media keys at this level
-  for (const [mediaKey, shortType] of Object.entries(VIEW_ONCE_MEDIA_KEYS)) {
-    const mediaObj = obj[mediaKey];
-    if (mediaObj && typeof mediaObj === 'object') {
-      if (insideViewOnce || mediaObj.viewOnce === true) {
-        return { mediaType: mediaKey, type: shortType, mediaObj };
-      }
+  for (const wrapper of UNWRAP_VIEW_ONCE_CONTAINERS) {
+    const inner = message[wrapper]?.message;
+    if (inner && typeof inner === 'object') {
+      const nextWrapped = wasViewOnceWrapped || VIEW_ONCE_ONLY_WRAPPERS.has(wrapper);
+      const found = extractViewOnceMedia(inner, nextWrapped, depth + 1);
+      if (found) return found;
     }
   }
 
-  // Recurse into nested objects (skip contextInfo to avoid false triggers on quoted replies)
-  for (const key of Object.keys(obj)) {
-    if (key === 'contextInfo' || key === 'quotedMessage') continue;
-    const child = obj[key];
-    if (!child || typeof child !== 'object' || Array.isArray(child) || Buffer.isBuffer(child)) {
-      continue;
-    }
-    const nextInside = insideViewOnce || VIEW_ONCE_WRAPPERS.has(key);
-    const found = findViewOnceMedia(child, nextInside, visited, depth + 1);
-    if (found) return found;
+  if (message.imageMessage && (wasViewOnceWrapped || message.imageMessage.viewOnce === true)) {
+    return { mediaType: 'image', mediaContent: message.imageMessage };
+  }
+  if (message.videoMessage && (wasViewOnceWrapped || message.videoMessage.viewOnce === true)) {
+    return { mediaType: 'video', mediaContent: message.videoMessage };
+  }
+  if (message.audioMessage && (wasViewOnceWrapped || message.audioMessage.viewOnce === true)) {
+    return { mediaType: 'audio', mediaContent: message.audioMessage };
   }
 
   return null;
@@ -1330,7 +1382,7 @@ async function handleViewOnceMessage(sock, msg) {
   const remoteJid = msg.key.remoteJid;
   if (!remoteJid || remoteJid === 'status@broadcast') return;
 
-  const detected = findViewOnceMedia(msg.message);
+  const detected = extractViewOnceMedia(msg.message);
   if (!detected) return;
 
   const msgId = msg.key.id;
@@ -1342,10 +1394,11 @@ async function handleViewOnceMessage(sock, msg) {
     }
   }
 
+  const { mediaType, mediaContent } = detected;
   const senderName = msg.pushName?.trim() || 'Unknown Contact';
   const senderNumber = formatJidNumber(resolveSenderJid(msg));
   const chatLabel = await getChatLabel(sock, remoteJid);
-  const originalCaption = detected.mediaObj?.caption?.trim();
+  const originalCaption = mediaContent?.caption?.trim();
 
   const captionLines = [
     '*Saved View-Once Media*',
@@ -1355,48 +1408,42 @@ async function handleViewOnceMessage(sock, msg) {
   if (originalCaption) captionLines.push('', originalCaption);
 
   try {
-    const fakeMsg = {
-      key: msg.key,
-      message: {
-        [detected.mediaType]: { ...detected.mediaObj, viewOnce: false },
-      },
-    };
+    const stream = await downloadContentFromMessage(mediaContent, mediaType);
+    const chunks = [];
+    for await (const chunk of stream) {
+      chunks.push(chunk);
+    }
+    const buffer = Buffer.concat(chunks);
 
-    const buffer = await downloadMediaMessage(
-      fakeMsg,
-      'buffer',
-      {},
-      { logger, reuploadRequest: sock.updateMediaMessage }
-    );
     if (!buffer || buffer.length === 0) {
       if (msgId) savedViewOnceIds.delete(msgId);
       return;
     }
 
-    if (detected.type === 'image') {
+    if (mediaType === 'image') {
       await sock.sendMessage(LOG_JID, {
         image: buffer,
         caption: captionLines.join('\n'),
-        mimetype: detected.mediaObj?.mimetype || 'image/jpeg',
+        mimetype: mediaContent?.mimetype || 'image/jpeg',
         viewOnce: false,
       });
-    } else if (detected.type === 'video') {
+    } else if (mediaType === 'video') {
       await sock.sendMessage(LOG_JID, {
         video: buffer,
         caption: captionLines.join('\n'),
-        mimetype: detected.mediaObj?.mimetype || 'video/mp4',
+        mimetype: mediaContent?.mimetype || 'video/mp4',
         viewOnce: false,
       });
     } else {
       await sock.sendMessage(LOG_JID, { text: captionLines.join('\n') });
       await sock.sendMessage(LOG_JID, {
         audio: buffer,
-        mimetype: detected.mediaObj?.mimetype || 'audio/ogg; codecs=opus',
-        ptt: Boolean(detected.mediaObj?.ptt),
+        mimetype: mediaContent?.mimetype || 'audio/ogg; codecs=opus',
+        ptt: Boolean(mediaContent?.ptt),
       });
     }
 
-    console.log(`[view-once] Saved ${detected.type} from ${senderName} (${senderNumber}) in ${chatLabel} to ${LOG_JID}`);
+    console.log(`[view-once] Saved ${mediaType} from ${senderName} (${senderNumber}) in ${chatLabel} to ${LOG_JID}`);
   } catch (err) {
     if (msgId) savedViewOnceIds.delete(msgId);
     console.error(`[view-once] Failed from ${senderNumber}:`, err?.message || err);
@@ -1542,8 +1589,39 @@ async function startBot() {
     if (connection === 'open') {
       isConnected = true;
       reconnectAttempts = 0;
-      const connectedId = sock.user?.id ? jidNormalizedUser(sock.user.id) : 'unknown';
-      console.log(`[wa] ${BOT_NAME} connected as ${connectedId}`);
+      const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+      console.log(`[wa] ${BOT_NAME} connected as ${ownerJid || 'unknown'}`);
+
+      if (ownerJid) {
+        await sock
+          .sendMessage(ownerJid, {
+            text: [
+              '🟢 *Bunny WA Bot Connected!*',
+              'Server is active and ready.',
+              `Time: ${formatColomboTimestamp(new Date())}`,
+            ].join('\n'),
+          })
+          .catch((err) =>
+            console.error('[wa] Failed to send online notification:', err?.message || err)
+          );
+      }
+
+      // Check for post-update restart confirmation
+      if (existsSync(RESTART_PENDING_FILE)) {
+        try {
+          const pendingRaw = await fs.readFile(RESTART_PENDING_FILE, 'utf8');
+          const pending = JSON.parse(pendingRaw);
+          await fs.rm(RESTART_PENDING_FILE, { force: true });
+          if (pending?.chatJid) {
+            await sock.sendMessage(pending.chatJid, {
+              text: '✅ *Bot Restarted Successfully!* Update is now live.',
+            });
+          }
+        } catch (err) {
+          console.error('[update] Failed to process restart_pending.json:', err?.message || err);
+          await fs.rm(RESTART_PENDING_FILE, { force: true }).catch(() => {});
+        }
+      }
     }
 
     if (connection === 'close') {
@@ -1591,7 +1669,7 @@ async function startBot() {
 
   // Main listener: statuses, view-once, revocations (protocolMessage), cache & commands
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
-    if ((type !== 'notify' && type !== 'append') || !Array.isArray(messages)) return;
+    if (!Array.isArray(messages)) return;
 
     for (const msg of messages) {
       if (!msg?.message || !msg.key?.remoteJid) continue;
