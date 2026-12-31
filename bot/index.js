@@ -66,6 +66,7 @@ const ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
 const HIGH_USAGE_THRESHOLD_PCT = 85;
 const RESTART_POLL_OPTION = '🔄 Restart Bot Now';
 const STATUS_OPT_SEEN = '👁️ Seen (Mark as Viewed)';
+const STATUS_OPT_SEEN_LIKE = '💚 Seen with Like';
 const STATUS_OPT_DOWNLOAD = '📥 Download to Gallery';
 const STATUS_OPT_DELETE = '🗑️ Delete for Everyone';
 const CLEANUP_EXTS = new Set([
@@ -2063,7 +2064,7 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
     return;
   }
 
-  // 2. Interactive Multi-Action Poll for Auto-Saved Statuses (Seen / Download / Delete)
+  // 2. Interactive Multi-Action Poll for Auto-Saved Statuses (4 silent options)
   const statusEntry = statusPollStore.get(key?.id);
   if (statusEntry) {
     try {
@@ -2079,9 +2080,21 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
 
         if (vote.name === STATUS_OPT_SEEN) {
           await sock.readMessages([statusEntry.statusKey]);
-          await sock.sendMessage(statusEntry.logJid, {
-            text: '👁️ Status marked as Seen!',
-          });
+        } else if (vote.name === STATUS_OPT_SEEN_LIKE) {
+          await sock.readMessages([statusEntry.statusKey]);
+          const rawSender =
+            statusEntry.statusSenderJid ||
+            statusEntry.statusKey?.participantAlt ||
+            statusEntry.statusKey?.participant ||
+            '';
+          const statusSenderJid = rawSender ? jidNormalizedUser(rawSender) : '';
+          const myJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+          const statusJidList = [...new Set([statusSenderJid, myJid].filter(Boolean))];
+          await sock.sendMessage(
+            'status@broadcast',
+            { react: { text: '💚', key: statusEntry.statusKey } },
+            { statusJidList }
+          );
         } else if (vote.name === STATUS_OPT_DOWNLOAD) {
           if (statusEntry.mediaType === 'image' && statusEntry.mediaBuffer) {
             await sock.sendMessage(statusEntry.logJid, {
@@ -2102,9 +2115,6 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
           } else if (statusEntry.caption) {
             await sock.sendMessage(statusEntry.logJid, { text: statusEntry.caption });
           }
-          await sock.sendMessage(statusEntry.logJid, {
-            text: '📥 Saved to Gallery!',
-          });
         } else if (vote.name === STATUS_OPT_DELETE) {
           if (statusEntry.forwardedMsgKey) {
             await sock.sendMessage(statusEntry.logJid, { delete: statusEntry.forwardedMsgKey }).catch(() => {});
@@ -2233,12 +2243,12 @@ async function handleStatusBroadcast(sock, msg) {
       forwardedMsg = await sock.sendMessage(logJid, { text: fullCaption }, { quoted: msg });
     }
 
-    // Do NOT mark as read automatically; send interactive multi-select Poll (selectableCount: 3)
+    // Do NOT mark as read automatically; send interactive 4-option Poll (silent actions)
     const pollSent = await sock.sendMessage(logJid, {
       poll: {
         name: `Status from ${senderName}`,
-        values: [STATUS_OPT_SEEN, STATUS_OPT_DOWNLOAD, STATUS_OPT_DELETE],
-        selectableCount: 3,
+        values: [STATUS_OPT_SEEN, STATUS_OPT_SEEN_LIKE, STATUS_OPT_DOWNLOAD, STATUS_OPT_DELETE],
+        selectableCount: 4,
       },
     });
 
@@ -2248,6 +2258,7 @@ async function handleStatusBroadcast(sock, msg) {
       }
       statusPollStore.set(pollSent.key.id, {
         statusKey: msg.key,
+        statusSenderJid: senderJid,
         forwardedMsgKey: forwardedMsg?.key || null,
         pollMsgKey: pollSent.key,
         pollMessage: pollSent.message,
@@ -2640,15 +2651,25 @@ async function handleViewOnceMessage(sock, msg) {
   }
 
   // IMMEDIATELY download decrypted media via Baileys v7 downloadMediaMessage
+  // Preserve outer viewOnceMessage/viewOnceMessageV2 wrapper FIRST; fall back to unwrapped inner only if needed
   if (!buffer || buffer.length === 0) {
     try {
-      const normalizedMsg = { key: msg.key, message: inner };
-      buffer = await downloadMediaMessage(
-        normalizedMsg,
-        'buffer',
-        {},
-        { logger: console, reuploadRequest: sock.updateMediaMessage }
-      );
+      try {
+        buffer = await downloadMediaMessage(
+          msg,
+          'buffer',
+          {},
+          { logger, reuploadRequest: sock.updateMediaMessage }
+        );
+      } catch (outerErr) {
+        console.warn(`[view-once] Original msg download failed for ${msgId}, retrying unwrapped:`, outerErr?.message || outerErr);
+        buffer = await downloadMediaMessage(
+          { key: msg.key, message: inner },
+          'buffer',
+          {},
+          { logger, reuploadRequest: sock.updateMediaMessage }
+        );
+      }
       if (buffer && buffer.length > 0) {
         await saveViewOnceEntry(
           msgId,
@@ -2801,20 +2822,29 @@ async function handleManualViewOnceCommand(sock, msg) {
     }
 
     try {
-      const normalizedQuote = {
-        key: {
-          remoteJid: contextInfo?.remoteJid || chatJid,
-          id: stanzaId || msg.key.id,
-          participant: contextInfo?.participant || undefined,
-        },
-        message: innerQuote || { [`${fallbackType}Message`]: fallbackNode },
+      const quoteKey = {
+        remoteJid: contextInfo?.remoteJid || chatJid,
+        id: stanzaId || msg.key.id,
+        participant: contextInfo?.participant || undefined,
       };
-      buffer = await downloadMediaMessage(
-        normalizedQuote,
-        'buffer',
-        {},
-        { logger: console, reuploadRequest: sock.updateMediaMessage }
-      );
+      const quoteInner = innerQuote || { [`${fallbackType}Message`]: fallbackNode };
+      // First attempt: wrap innerQuote inside viewOnceMessageV2; second attempt: unwrapped innerQuote
+      try {
+        buffer = await downloadMediaMessage(
+          { key: quoteKey, message: { viewOnceMessageV2: { message: quoteInner } } },
+          'buffer',
+          {},
+          { logger, reuploadRequest: sock.updateMediaMessage }
+        );
+      } catch (wrappedErr) {
+        console.warn('[vv] Wrapped viewOnceMessageV2 fallback failed, trying unwrapped:', wrappedErr?.message || wrappedErr);
+        buffer = await downloadMediaMessage(
+          { key: quoteKey, message: quoteInner },
+          'buffer',
+          {},
+          { logger, reuploadRequest: sock.updateMediaMessage }
+        );
+      }
       if (!buffer || buffer.length === 0) throw new Error('Downloaded media buffer is empty.');
       mediaType = fallbackType;
       mimetype =
@@ -3051,40 +3081,48 @@ function extractEditPayload(rawMessage, fallbackKey) {
   return null;
 }
 
-async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
-  if (!msgKey || !rawMessage) return;
-  const edit = extractEditPayload(rawMessage, msgKey);
-  if (!edit) return;
+async function reportEditedMessage(
+  sock,
+  targetId,
+  newText,
+  targetKey,
+  msgKey,
+  rawMessage,
+  pushName
+) {
+  if (!targetId || !newText) return false;
+
+  const cached = messageCache.get(targetId);
+  const originalText = cached?.text || '(Original text not in cache)';
+  if (cached && cached.text === newText) return false;
 
   // Deduplicate across messages.upsert & messages.update using recentEdits Set
-  const signature = `${edit.targetId}:${edit.newText}`;
-  if (recentEdits.has(signature)) return;
+  const signature = `${targetId}:${newText}`;
+  if (recentEdits.has(signature)) return false;
   recentEdits.add(signature);
   while (recentEdits.size > MAX_EDIT_DEDUP) {
     recentEdits.delete(recentEdits.values().next().value);
   }
 
   const logJid = getLogJid(sock);
-  if (!logJid) return;
+  if (!logJid) return false;
 
-  const cached = messageCache.get(edit.targetId);
-  const senderJid = cached?.senderJid || resolveSenderJid({ key: edit.targetKey || msgKey });
-  const originalText = cached?.text || '(Original text not in cache)';
-  if (cached && cached.text === edit.newText) return;
+  const effectiveKey = targetKey || msgKey;
+  const senderJid = cached?.senderJid || resolveSenderJid({ key: effectiveKey });
 
   // Update messageCache with new text so consecutive edits are also tracked
   if (cached) {
-    cached.text = edit.newText;
+    cached.text = newText;
     cached.timestamp = Date.now();
   } else {
-    messageCache.set(edit.targetId, {
-      rawMsg: { key: edit.targetKey || msgKey, message: rawMessage },
-      remoteJid: edit.remoteJid || msgKey.remoteJid,
-      chatJid: edit.remoteJid || msgKey.remoteJid,
+    messageCache.set(targetId, {
+      rawMsg: { key: effectiveKey, message: rawMessage },
+      remoteJid: effectiveKey?.remoteJid || msgKey?.remoteJid,
+      chatJid: effectiveKey?.remoteJid || msgKey?.remoteJid,
       senderJid,
-      pushName: pushName?.trim() || (msgKey.fromMe ? 'You' : 'Unknown Contact'),
-      senderName: pushName?.trim() || (msgKey.fromMe ? 'You' : 'Unknown Contact'),
-      text: edit.newText,
+      pushName: pushName?.trim() || (effectiveKey?.fromMe ? 'You' : 'Unknown Contact'),
+      senderName: pushName?.trim() || (effectiveKey?.fromMe ? 'You' : 'Unknown Contact'),
+      text: newText,
       mediaType: null,
       mimetype: null,
       ptt: false,
@@ -3093,9 +3131,12 @@ async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
   }
 
   const senderName =
-    cached?.pushName || pushName?.trim() || (msgKey.fromMe ? 'You' : 'Unknown Contact');
-  const senderNumber = resolveSenderNumber(senderJid, edit.targetKey || msgKey);
-  const chatLabel = await getChatLabel(sock, cached?.chatJid || edit.remoteJid || msgKey.remoteJid);
+    cached?.pushName || pushName?.trim() || (effectiveKey?.fromMe ? 'You' : 'Unknown Contact');
+  const senderNumber = resolveSenderNumber(senderJid, effectiveKey);
+  const chatLabel = await getChatLabel(
+    sock,
+    cached?.chatJid || effectiveKey?.remoteJid || msgKey?.remoteJid
+  );
 
   const report = [
     '✏️ *Message Edited!*',
@@ -3106,12 +3147,28 @@ async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
     originalText,
     '',
     '🆕 *Edited Message:*',
-    edit.newText,
+    newText,
   ].join('\n');
 
   await sock.sendMessage(logJid, { text: report }).catch((err) => {
     console.error('[anti-edit] Failed:', err?.message || err);
   });
+  return true;
+}
+
+async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
+  if (!msgKey || !rawMessage) return false;
+  const edit = extractEditPayload(rawMessage, msgKey);
+  if (!edit) return false;
+  return reportEditedMessage(
+    sock,
+    edit.targetId,
+    edit.newText,
+    edit.targetKey,
+    msgKey,
+    rawMessage,
+    pushName
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -4682,16 +4739,30 @@ async function startBot() {
             pushName: update.pushName,
           });
 
-          // Check edits on ALL updates (including fromMe edits)
+          // Anti-Edit on ALL updates (including Baileys v7 unwrapped edits & fromMe edits)
           const updProto =
             update.message.protocolMessage ||
             update.message.editedMessage?.message?.protocolMessage ||
             update.message.ephemeralMessage?.message?.protocolMessage;
-          if (
-            updProto &&
-            (updProto.type === 14 || updProto.type === 'MESSAGE_EDIT' || updProto.editedMessage)
-          ) {
-            await handleEditedMessage(sock, update.message, key, update.pushName);
+          const isRevoke = updProto && (updProto.type === 0 || updProto.type === 'REVOKE');
+          const isReaction = Boolean(update.message.reactionMessage);
+
+          if (!isRevoke && !isReaction) {
+            const handledEdit = await handleEditedMessage(sock, update.message, key, update.pushName);
+            if (!handledEdit && key?.id) {
+              const directNewText = extractText(update.message);
+              if (directNewText) {
+                await reportEditedMessage(
+                  sock,
+                  key.id,
+                  directNewText,
+                  key,
+                  key,
+                  update.message,
+                  update.pushName
+                );
+              }
+            }
           }
         }
 
