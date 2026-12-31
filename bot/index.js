@@ -91,7 +91,10 @@ const YT_FETCH_HEADERS = {
 };
 const MAX_GDRIVE_BYTES = 150 * 1024 * 1024; // 150 MB safety cap for Koyeb 512 MB RAM
 const MAX_APK_BYTES = 100 * 1024 * 1024; // 100 MB safety cap for .apk downloads
+const MAX_MEDIAFIRE_BYTES = 100 * 1024 * 1024; // 100 MB safety cap for .mediafire downloads
 const MAX_DLA_BYTES = 80 * 1024 * 1024; // 80 MB safety cap for universal downloader
+const MAX_MEDIA_TOOL_BYTES = 25 * 1024 * 1024; // 25 MB safety cap for .rotate / .cut / .trim
+const MAX_REVERSE_BYTES = 15 * 1024 * 1024; // 15 MB safety cap for .reverse (buffers frames in RAM)
 const MAX_VIEW_ONCE_CACHE = 100; // Max 100 decrypted view-once items on disk + memory
 const MAX_LID_MAP = 1000;
 const MAX_EDIT_DEDUP = 500;
@@ -268,9 +271,43 @@ setInterval(() => {
 // ---------------------------------------------------------------------------
 // General Message, JID & Formatting Helpers
 // ---------------------------------------------------------------------------
+function normalizeWhatsAppJid(rawJid) {
+  if (!rawJid || typeof rawJid !== 'string') return '';
+  const trimmed = rawJid.trim();
+  if (!trimmed) return '';
+  // Strip Baileys multi-device ":device" suffix before normalization
+  const atIndex = trimmed.indexOf('@');
+  if (atIndex === -1) {
+    const digits = trimmed.split(':')[0].replace(/\D/g, '');
+    return digits ? `${digits}@s.whatsapp.net` : '';
+  }
+  const userPart = trimmed.slice(0, atIndex).split(':')[0];
+  const domain = trimmed.slice(atIndex + 1).toLowerCase();
+  if (domain === 'lid') {
+    const lidKey = `${userPart}@lid`;
+    const mapped = lidToPnMap.get(lidKey);
+    if (mapped && mapped.endsWith('@s.whatsapp.net')) return mapped;
+    return lidKey;
+  }
+  if (domain === 'c.us' || domain === 's.whatsapp.net') {
+    const digits = userPart.replace(/\D/g, '');
+    return digits ? `${digits}@s.whatsapp.net` : '';
+  }
+  return jidNormalizedUser(trimmed);
+}
+
+function getNormalizedSelfJid(sock) {
+  const rawId = sock?.user?.id || '';
+  const normalized = normalizeWhatsAppJid(rawId);
+  if (normalized.endsWith('@s.whatsapp.net')) return normalized;
+  const fallbackDigits = (sock?.user?.phoneNumber || '').replace(/\D/g, '');
+  if (fallbackDigits) return `${fallbackDigits}@s.whatsapp.net`;
+  return normalized || (rawId ? jidNormalizedUser(rawId) : '');
+}
+
 function getLogJid(sock) {
   if (CONFIGURED_LOG_JID) return CONFIGURED_LOG_JID;
-  return sock?.user?.id ? jidNormalizedUser(sock.user.id) : '';
+  return getNormalizedSelfJid(sock);
 }
 
 function unwrapMessage(m) {
@@ -2650,11 +2687,23 @@ async function handleFullDpCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   if (!sock.user?.id) return;
 
-  const myJid = jidNormalizedUser(sock.user.id);
+  const myJid = getNormalizedSelfJid(sock);
+  if (!myJid) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Could not determine bot account JID for updating profile picture.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
   const contextInfo = extractContextInfo(msg.message);
   const quotedUnwrapped = unwrapMessage(contextInfo?.quotedMessage);
+  const cachedRaw = contextInfo?.stanzaId ? messageCache.get(contextInfo.stanzaId)?.rawMsg : null;
+  const cachedInner = cachedRaw?.message ? unwrapMessage(cachedRaw.message) : null;
+  const imageNode = quotedUnwrapped?.imageMessage || cachedInner?.imageMessage;
 
-  if (!quotedUnwrapped?.imageMessage) {
+  if (!imageNode) {
     await sock.sendMessage(
       chatJid,
       { text: `Please reply to an image with ${COMMAND_PREFIX}fulldp (or ${COMMAND_PREFIX}fullpp).` },
@@ -2667,19 +2716,28 @@ async function handleFullDpCommand(sock, msg) {
   let tempDir = null;
 
   try {
-    const quotedKey = {
-      remoteJid: contextInfo.remoteJid || chatJid,
-      id: contextInfo.stanzaId,
-      participant: contextInfo.participant || undefined,
-    };
-    const imageBuffer = await downloadMediaMessage(
-      { key: quotedKey, message: quotedUnwrapped },
-      'buffer',
-      {},
-      { logger, reuploadRequest: sock.updateMediaMessage }
-    );
+    let imageBuffer = null;
+    try {
+      const stream = await downloadContentFromMessage(imageNode, 'image');
+      imageBuffer = await streamToBuffer(stream);
+    } catch {
+      const quotedKey = {
+        remoteJid: cachedRaw?.key?.remoteJid || contextInfo?.remoteJid || chatJid,
+        id: contextInfo?.stanzaId || msg.key.id,
+        participant: cachedRaw?.key?.participant || contextInfo?.participant || undefined,
+      };
+      imageBuffer = await downloadMediaMessage(
+        { key: quotedKey, message: { imageMessage: imageNode } },
+        'buffer',
+        {},
+        { logger, reuploadRequest: sock.updateMediaMessage }
+      );
+    }
     if (!imageBuffer || imageBuffer.length === 0) {
       throw new Error('Downloaded image buffer is empty.');
+    }
+    if (imageBuffer.length > MAX_IMAGE_BYTES) {
+      throw new Error(`Image exceeds ${(MAX_IMAGE_BYTES / 1024 / 1024).toFixed(0)} MB limit.`);
     }
 
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-fulldp-'));
@@ -2689,28 +2747,63 @@ async function handleFullDpCommand(sock, msg) {
 
     await execFileAsync(
       'ffmpeg',
-      ['-y', '-i', inPath, '-filter_complex', FULLDP_FILTER, '-frames:v', '1', '-q:v', '2', outPath],
+      [
+        '-y',
+        '-i',
+        inPath,
+        '-filter_complex',
+        FULLDP_FILTER,
+        '-frames:v',
+        '1',
+        '-pix_fmt',
+        'yuvj420p',
+        '-q:v',
+        '2',
+        '-threads',
+        '1',
+        outPath,
+      ],
       { timeout: 30_000 }
     );
 
     const imgBuffer = await fs.readFile(outPath);
 
-    // Direct Baileys binary IQ upload — completely bypasses sharp/jimp resizer on Koyeb
-    await sock.query({
-      tag: 'iq',
-      attrs: {
-        to: '@s.whatsapp.net',
-        type: 'set',
-        xmlns: 'w:profile:picture',
-      },
-      content: [
-        {
-          tag: 'picture',
-          attrs: { type: 'image' },
-          content: imgBuffer,
+    // Direct Baileys binary IQ upload using normalized @s.whatsapp.net target JID (bypasses sharp/jimp)
+    try {
+      await sock.query({
+        tag: 'iq',
+        attrs: {
+          to: 's.whatsapp.net',
+          target: myJid,
+          type: 'set',
+          xmlns: 'w:profile:picture',
         },
-      ],
-    });
+        content: [
+          {
+            tag: 'picture',
+            attrs: { type: 'image' },
+            content: imgBuffer,
+          },
+        ],
+      });
+    } catch (iqErr) {
+      console.warn('[fulldp] Primary IQ upload failed, retrying direct to normalized JID:', iqErr?.message || iqErr);
+      await sock.query({
+        tag: 'iq',
+        attrs: {
+          to: myJid,
+          type: 'set',
+          xmlns: 'w:profile:picture',
+        },
+        content: [
+          {
+            tag: 'picture',
+            attrs: { type: 'image' },
+            content: imgBuffer,
+          },
+        ],
+      });
+    }
 
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
     await sock.sendMessage(
@@ -2919,7 +3012,8 @@ async function handleViewOnceMessage(sock, msg) {
     }
   }
 
-  // Download stream directly via downloadContentFromMessage + streamToBuffer (fallback to downloadMediaMessage)
+  // Download stream directly via downloadContentFromMessage + streamToBuffer
+  // Fallbacks: (1) original wrapped msg, (2) unwrapped direct media node (handles both viewOnceMessageV2 & viewOnce: true)
   if (!buffer || buffer.length === 0) {
     try {
       try {
@@ -2930,12 +3024,26 @@ async function handleViewOnceMessage(sock, msg) {
           `[view-once] downloadContentFromMessage failed for ${msgId}, retrying downloadMediaMessage:`,
           streamErr?.message || streamErr
         );
-        buffer = await downloadMediaMessage(
-          msg,
-          'buffer',
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage }
-        );
+        try {
+          buffer = await downloadMediaMessage(
+            msg,
+            'buffer',
+            {},
+            { logger, reuploadRequest: sock.updateMediaMessage }
+          );
+        } catch (wrappedErr) {
+          console.warn(
+            `[view-once] Wrapped downloadMediaMessage failed for ${msgId}, retrying unwrapped node:`,
+            wrappedErr?.message || wrappedErr
+          );
+          const mediaKeyName = `${mediaType}Message`;
+          buffer = await downloadMediaMessage(
+            { key: msg.key, message: { [mediaKeyName]: mediaNode } },
+            'buffer',
+            {},
+            { logger, reuploadRequest: sock.updateMediaMessage }
+          );
+        }
       }
       if (buffer && buffer.length > 0) {
         await saveViewOnceEntry(
@@ -3781,6 +3889,791 @@ async function handleJidCommand(sock, msg) {
     contextInfo?.participant ||
     chatJid;
   await sock.sendMessage(chatJid, { text: target }, { quoted: msg });
+}
+
+// ---------------------------------------------------------------------------
+// 10b. Adapted Lavanter Media, Profile & MediaFire Tools (Low-RAM + Cleanup)
+// ---------------------------------------------------------------------------
+function parseMediaTimeSeconds(token) {
+  if (!token || typeof token !== 'string') return NaN;
+  const cleaned = token.trim();
+  if (/^\d+(\.\d+)?$/.test(cleaned)) {
+    const val = Number(cleaned);
+    return Number.isFinite(val) && val >= 0 ? val : NaN;
+  }
+  const parts = cleaned.split(':');
+  if (parts.length < 2 || parts.length > 3) return NaN;
+  let total = 0;
+  for (const part of parts) {
+    if (!/^\d+(\.\d+)?$/.test(part)) return NaN;
+    total = total * 60 + Number(part);
+  }
+  return Number.isFinite(total) && total >= 0 ? total : NaN;
+}
+
+function formatMediaTime(seconds) {
+  const s = Math.max(0, Math.round(seconds));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+async function resolveQuotedToolMedia(sock, msg, allowedTypes) {
+  const chatJid = msg.key.remoteJid;
+  const contextInfo = extractContextInfo(msg.message);
+  const quotedUnwrapped = unwrapMessage(contextInfo?.quotedMessage);
+  const cachedRaw = contextInfo?.stanzaId ? messageCache.get(contextInfo.stanzaId)?.rawMsg : null;
+  const cachedInner = cachedRaw?.message ? unwrapMessage(cachedRaw.message) : null;
+
+  const pick = (obj) => {
+    if (!obj || typeof obj !== 'object') return null;
+    for (const type of allowedTypes) {
+      const node = obj[`${type}Message`];
+      if (node) return { mediaType: type, node };
+    }
+    return null;
+  };
+
+  const picked = pick(quotedUnwrapped) || pick(cachedInner);
+  if (!picked) return null;
+
+  let buffer = null;
+  try {
+    const stream = await downloadContentFromMessage(picked.node, picked.mediaType);
+    buffer = await streamToBuffer(stream);
+  } catch {
+    const quotedKey = {
+      remoteJid: cachedRaw?.key?.remoteJid || contextInfo?.remoteJid || chatJid,
+      id: contextInfo?.stanzaId || msg.key.id,
+      participant: cachedRaw?.key?.participant || contextInfo?.participant || undefined,
+    };
+    buffer = await downloadMediaMessage(
+      { key: quotedKey, message: { [`${picked.mediaType}Message`]: picked.node } },
+      'buffer',
+      {},
+      { logger, reuploadRequest: sock.updateMediaMessage }
+    );
+  }
+
+  if (!buffer || buffer.length === 0) {
+    throw new Error('Could not download the replied media.');
+  }
+  return { ...picked, buffer };
+}
+
+async function handleRotateCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const dirArg = (rawArgs || 'right').trim().toLowerCase().split(/\s+/)[0];
+
+  const filterMap = {
+    left: { filter: 'transpose=2', label: 'left (90° CCW)' },
+    ccw: { filter: 'transpose=2', label: 'left (90° CCW)' },
+    '270': { filter: 'transpose=2', label: 'left (90° CCW)' },
+    right: { filter: 'transpose=1', label: 'right (90° CW)' },
+    cw: { filter: 'transpose=1', label: 'right (90° CW)' },
+    '90': { filter: 'transpose=1', label: 'right (90° CW)' },
+    flip: { filter: 'hflip', label: 'horizontal flip' },
+    hflip: { filter: 'hflip', label: 'horizontal flip' },
+    mirror: { filter: 'hflip', label: 'horizontal flip' },
+    vflip: { filter: 'vflip', label: 'vertical flip' },
+    '180': { filter: 'transpose=1,transpose=1', label: '180°' },
+  };
+
+  const chosen = filterMap[dirArg];
+  if (!chosen) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: `Usage: reply to an image or video with ${COMMAND_PREFIX}rotate left | right | flip | vflip | 180`,
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  let tempDir = null;
+
+  try {
+    const media = await resolveQuotedToolMedia(sock, msg, ['image', 'video']);
+    if (!media) {
+      await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      await sock.sendMessage(
+        chatJid,
+        { text: `Please reply to an image or video with ${COMMAND_PREFIX}rotate [left|right|flip].` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (media.buffer.length > MAX_MEDIA_TOOL_BYTES) {
+      throw new Error(`Media exceeds ${(MAX_MEDIA_TOOL_BYTES / 1024 / 1024).toFixed(0)} MB Koyeb safety limit.`);
+    }
+
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-rotate-'));
+    const isImage = media.mediaType === 'image';
+    const inPath = path.join(tempDir, isImage ? 'input.img' : 'input.mp4');
+    const outPath = path.join(tempDir, isImage ? 'output.jpg' : 'output.mp4');
+    await fs.writeFile(inPath, media.buffer);
+
+    if (isImage) {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', inPath, '-vf', chosen.filter, '-q:v', '2', '-threads', '1', outPath],
+        { timeout: 30_000 }
+      );
+      const outBuf = await fs.readFile(outPath);
+      await sock.sendMessage(
+        chatJid,
+        { image: outBuf, mimetype: 'image/jpeg', caption: `🔄 Rotated: ${chosen.label}` },
+        { quoted: msg }
+      );
+    } else {
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          inPath,
+          '-vf',
+          chosen.filter,
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '28',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'copy',
+          '-movflags',
+          '+faststart',
+          '-threads',
+          '1',
+          outPath,
+        ],
+        { timeout: 90_000 }
+      );
+      const outBuf = await fs.readFile(outPath);
+      await sock.sendMessage(
+        chatJid,
+        { video: outBuf, mimetype: 'video/mp4', caption: `🔄 Rotated: ${chosen.label}` },
+        { quoted: msg }
+      );
+    }
+
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[rotate] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(chatJid, { text: `Rotate failed: ${err?.message || 'Error'}` }, { quoted: msg })
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function handleTrimCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const parts = (rawArgs || '').trim().split(/\s+/).filter(Boolean);
+
+  let startSec = 0;
+  let durationSec = NaN;
+  if (parts.length === 1) {
+    durationSec = parseMediaTimeSeconds(parts[0]);
+  } else if (parts.length >= 2) {
+    startSec = parseMediaTimeSeconds(parts[0]);
+    const endSec = parseMediaTimeSeconds(parts[1]);
+    if (Number.isFinite(startSec) && Number.isFinite(endSec) && endSec > startSec) {
+      durationSec = endSec - startSec;
+    }
+  }
+
+  if (!Number.isFinite(startSec) || !Number.isFinite(durationSec) || durationSec <= 0) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: `Usage: reply to a video/audio with:\n• ${COMMAND_PREFIX}trim 0:10 0:25\n• ${COMMAND_PREFIX}cut 5 20\n• ${COMMAND_PREFIX}trim 15 (first 15s)`,
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  if (durationSec > 300) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Maximum trim length is 5 minutes (300s) to protect Koyeb RAM.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  let tempDir = null;
+
+  try {
+    const media = await resolveQuotedToolMedia(sock, msg, ['video', 'audio']);
+    if (!media) {
+      await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      await sock.sendMessage(
+        chatJid,
+        { text: `Please reply to a video or audio with ${COMMAND_PREFIX}trim <start> <end>.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (media.buffer.length > MAX_MEDIA_TOOL_BYTES) {
+      throw new Error(`Media exceeds ${(MAX_MEDIA_TOOL_BYTES / 1024 / 1024).toFixed(0)} MB Koyeb safety limit.`);
+    }
+
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-trim-'));
+    const isVideo = media.mediaType === 'video';
+    const inPath = path.join(tempDir, isVideo ? 'input.mp4' : 'input.audio');
+    const outPath = path.join(tempDir, isVideo ? 'output.mp4' : 'output.mp3');
+    await fs.writeFile(inPath, media.buffer);
+
+    const startArg = String(startSec);
+    const durArg = String(durationSec);
+
+    if (isVideo) {
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-ss',
+            startArg,
+            '-i',
+            inPath,
+            '-t',
+            durArg,
+            '-c',
+            'copy',
+            '-movflags',
+            '+faststart',
+            outPath,
+          ],
+          { timeout: 45_000 }
+        );
+      } catch {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-ss',
+            startArg,
+            '-i',
+            inPath,
+            '-t',
+            durArg,
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '28',
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-movflags',
+            '+faststart',
+            '-threads',
+            '1',
+            outPath,
+          ],
+          { timeout: 90_000 }
+        );
+      }
+      const outBuf = await fs.readFile(outPath);
+      await sock.sendMessage(
+        chatJid,
+        {
+          video: outBuf,
+          mimetype: 'video/mp4',
+          caption: `✂️ Trimmed ${formatMediaTime(startSec)} → ${formatMediaTime(startSec + durationSec)}`,
+        },
+        { quoted: msg }
+      );
+    } else {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-ss', startArg, '-i', inPath, '-t', durArg, '-vn', '-c:a', 'libmp3lame', '-q:a', '4', outPath],
+        { timeout: 45_000 }
+      );
+      const outBuf = await fs.readFile(outPath);
+      await sock.sendMessage(
+        chatJid,
+        { audio: outBuf, mimetype: 'audio/mpeg', ptt: false },
+        { quoted: msg }
+      );
+    }
+
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[trim] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(chatJid, { text: `Trim failed: ${err?.message || 'Error'}` }, { quoted: msg })
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function handleReverseCommand(sock, msg) {
+  const chatJid = msg.key.remoteJid;
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  let tempDir = null;
+
+  try {
+    const media = await resolveQuotedToolMedia(sock, msg, ['video', 'audio']);
+    if (!media) {
+      await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      await sock.sendMessage(
+        chatJid,
+        { text: `Please reply to a short video or audio (<15 MB) with ${COMMAND_PREFIX}reverse.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    if (media.buffer.length > MAX_REVERSE_BYTES) {
+      throw new Error(`Media exceeds ${(MAX_REVERSE_BYTES / 1024 / 1024).toFixed(0)} MB limit for reverse (protects Koyeb RAM).`);
+    }
+
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-rev-'));
+    const isVideo = media.mediaType === 'video';
+    const inPath = path.join(tempDir, isVideo ? 'input.mp4' : 'input.audio');
+    const outPath = path.join(tempDir, isVideo ? 'output.mp4' : 'output.mp3');
+    await fs.writeFile(inPath, media.buffer);
+
+    if (isVideo) {
+      try {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            inPath,
+            '-vf',
+            'reverse',
+            '-af',
+            'areverse',
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '28',
+            '-pix_fmt',
+            'yuv420p',
+            '-c:a',
+            'aac',
+            '-movflags',
+            '+faststart',
+            '-threads',
+            '1',
+            outPath,
+          ],
+          { timeout: 90_000 }
+        );
+      } catch {
+        // Fallback for silent videos without an audio track
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            inPath,
+            '-vf',
+            'reverse',
+            '-an',
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '28',
+            '-pix_fmt',
+            'yuv420p',
+            '-movflags',
+            '+faststart',
+            '-threads',
+            '1',
+            outPath,
+          ],
+          { timeout: 90_000 }
+        );
+      }
+      const outBuf = await fs.readFile(outPath);
+      await sock.sendMessage(
+        chatJid,
+        { video: outBuf, mimetype: 'video/mp4', caption: '⏪ Reversed video' },
+        { quoted: msg }
+      );
+    } else {
+      await execFileAsync(
+        'ffmpeg',
+        ['-y', '-i', inPath, '-af', 'areverse', '-c:a', 'libmp3lame', '-q:a', '4', outPath],
+        { timeout: 45_000 }
+      );
+      const outBuf = await fs.readFile(outPath);
+      await sock.sendMessage(
+        chatJid,
+        { audio: outBuf, mimetype: 'audio/mpeg', ptt: false },
+        { quoted: msg }
+      );
+    }
+
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[reverse] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(chatJid, { text: `Reverse failed: ${err?.message || 'Error'}` }, { quoted: msg })
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function handleWhoisCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const contextInfo = extractContextInfo(msg.message);
+  let targetJid = '';
+
+  if (contextInfo?.mentionedJid?.length) {
+    targetJid = contextInfo.mentionedJid[0];
+  } else if (contextInfo?.participant) {
+    targetJid = contextInfo.participant;
+  } else if (rawArgs && rawArgs.trim()) {
+    const digits = rawArgs.replace(/\D/g, '');
+    if (digits.length >= 7) {
+      targetJid = `${digits}@s.whatsapp.net`;
+    }
+  } else if (chatJid && !chatJid.endsWith('@g.us')) {
+    targetJid = chatJid;
+  } else {
+    targetJid = resolveSenderJid(msg);
+  }
+
+  targetJid = normalizeWhatsAppJid(targetJid);
+  if (!targetJid) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Usage: ${COMMAND_PREFIX}whois @user | reply | <number>` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const phone = resolveSenderNumber(targetJid, contextInfo?.stanzaId ? messageCache.get(contextInfo.stanzaId)?.rawMsg?.key : null);
+  let aboutText = 'Unavailable / Private';
+  let setAtText = '';
+  let ppUrl = null;
+  let onWa = null;
+
+  try {
+    const statusRes = await sock.fetchStatus(targetJid);
+    const statusObj = Array.isArray(statusRes) ? statusRes[0] : statusRes;
+    const rawStatus = statusObj?.status?.status || statusObj?.status;
+    if (typeof rawStatus === 'string' && rawStatus.trim()) {
+      aboutText = rawStatus.trim();
+    }
+    const rawSetAt = statusObj?.status?.setAt || statusObj?.setAt;
+    if (rawSetAt) {
+      const dateObj = rawSetAt instanceof Date ? rawSetAt : new Date(rawSetAt);
+      if (!Number.isNaN(dateObj.getTime())) {
+        setAtText = formatColomboTimestamp(dateObj);
+      }
+    }
+  } catch {
+    // Privacy settings may block bio lookup
+  }
+
+  try {
+    ppUrl = await sock.profilePictureUrl(targetJid, 'image');
+  } catch {
+    try {
+      ppUrl = await sock.profilePictureUrl(targetJid, 'preview');
+    } catch {
+      ppUrl = null;
+    }
+  }
+
+  if (targetJid.endsWith('@s.whatsapp.net')) {
+    try {
+      const check = await sock.onWhatsApp(targetJid);
+      if (Array.isArray(check) && check[0]) onWa = check[0].exists;
+    } catch {
+      onWa = null;
+    }
+  }
+
+  const lines = [
+    '*👤 WhatsApp Profile Info*',
+    `• *Number:* ${phone}`,
+    `• *JID:* ${targetJid}`,
+  ];
+  if (onWa !== null) lines.push(`• *Registered:* ${onWa ? 'Yes ✅' : 'No ❌'}`);
+  lines.push(`• *About:* ${aboutText}`);
+  if (setAtText) lines.push(`• *About Updated:* ${setAtText}`);
+  const caption = lines.join('\n');
+
+  if (ppUrl) {
+    try {
+      const res = await axios.get(ppUrl, {
+        responseType: 'arraybuffer',
+        timeout: 15_000,
+        maxContentLength: MAX_IMAGE_BYTES,
+      });
+      await sock.sendMessage(
+        chatJid,
+        { image: Buffer.from(res.data), mimetype: 'image/jpeg', caption },
+        { quoted: msg }
+      );
+      return;
+    } catch {
+      // Fall back to text-only card
+    }
+  }
+
+  await sock.sendMessage(chatJid, { text: caption }, { quoted: msg });
+}
+
+async function handleGjidCommand(sock, msg) {
+  const chatJid = msg.key.remoteJid;
+
+  // Non-owners only see the current group's JID so private group lists aren't leaked
+  if (!isOwnerMessage(sock, msg)) {
+    if (!chatJid.endsWith('@g.us')) {
+      await sock.sendMessage(
+        chatJid,
+        { text: 'Only the bot owner can list all group JIDs.' },
+        { quoted: msg }
+      );
+      return;
+    }
+    await sock.sendMessage(chatJid, { text: `📌 *Group JID:*\n${chatJid}` }, { quoted: msg });
+    return;
+  }
+
+  try {
+    const groupsObj = await sock.groupFetchAllParticipating();
+    const groups = Object.values(groupsObj || {}).sort((a, b) =>
+      String(a.subject || '').localeCompare(String(b.subject || ''))
+    );
+    if (groups.length === 0) {
+      await sock.sendMessage(chatJid, { text: 'Not participating in any groups yet.' }, { quoted: msg });
+      return;
+    }
+
+    const lines = [`*👥 Joined Groups (${groups.length})*`, ''];
+    groups.forEach((g, idx) => {
+      const count = Array.isArray(g.participants) ? g.participants.length : 0;
+      lines.push(`${idx + 1}. *${g.subject || 'Unnamed Group'}* (${count} members)`);
+      lines.push(`   \`${g.id}\``);
+    });
+
+    const fullText = lines.join('\n');
+    if (fullText.length <= 3800) {
+      await sock.sendMessage(chatJid, { text: fullText }, { quoted: msg });
+    } else {
+      let chunk = '';
+      for (const line of lines) {
+        if ((chunk + '\n' + line).length > 3500) {
+          await sock.sendMessage(chatJid, { text: chunk }, { quoted: msg });
+          chunk = line;
+        } else {
+          chunk = chunk ? `${chunk}\n${line}` : line;
+        }
+      }
+      if (chunk) await sock.sendMessage(chatJid, { text: chunk }, { quoted: msg });
+    }
+  } catch (err) {
+    console.error('[gjid] Failed:', err?.message || err);
+    await sock.sendMessage(
+      chatJid,
+      { text: `Could not fetch groups: ${err?.message || 'Error'}` },
+      { quoted: msg }
+    );
+  }
+}
+
+function isAllowedMediaFireHost(hostname) {
+  const host = String(hostname || '').toLowerCase();
+  return (
+    host === 'mediafire.com' ||
+    host.endsWith('.mediafire.com') ||
+    host === 'mediafire.bz' ||
+    host.endsWith('.mediafire.bz')
+  );
+}
+
+function extractMediaFireDirectUrl(html) {
+  if (!html || typeof html !== 'string') return null;
+
+  // 1. Direct href on id="downloadButton"
+  const btnMatch = html.match(/id=["']downloadButton["'][^>]*href=["'](https?:\/\/[^"']+)["']/i);
+  if (btnMatch?.[1]) return btnMatch[1];
+
+  const revBtnMatch = html.match(/href=["'](https?:\/\/[^"']+)["'][^>]*id=["']downloadButton["']/i);
+  if (revBtnMatch?.[1]) return revBtnMatch[1];
+
+  // 2. Scrambled base64 attribute sometimes used by MediaFire
+  const scrambledMatch = html.match(/data-scrambled-url=["']([A-Za-z0-9+/=]+)["']/i);
+  if (scrambledMatch?.[1]) {
+    try {
+      const decoded = Buffer.from(scrambledMatch[1], 'base64').toString('utf8').trim();
+      if (/^https?:\/\//i.test(decoded)) return decoded;
+    } catch {
+      // Ignore malformed base64
+    }
+  }
+
+  // 3. Fallback direct download subdomain match
+  const directMatch = html.match(/https?:\/\/download\d*\.mediafire\.com\/[^\s"'<>]+/i);
+  return directMatch?.[0] || null;
+}
+
+async function handleMediaFireCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const inputUrl = (rawArgs || '').trim().split(/\s+/)[0];
+
+  if (!inputUrl) {
+    await sock.sendMessage(
+      chatJid,
+      { text: `Usage: ${COMMAND_PREFIX}mediafire <MediaFire URL>` },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  let parsedInput;
+  try {
+    parsedInput = new URL(inputUrl);
+  } catch {
+    await sock.sendMessage(chatJid, { text: 'Invalid URL provided.' }, { quoted: msg });
+    return;
+  }
+
+  if (
+    !['http:', 'https:'].includes(parsedInput.protocol) ||
+    !isAllowedMediaFireHost(parsedInput.hostname)
+  ) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Please provide a valid mediafire.com URL.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  let tempDir = null;
+
+  try {
+    const pageRes = await axios.get(parsedInput.href, {
+      timeout: 20_000,
+      maxRedirects: 5,
+      headers: { 'User-Agent': DESKTOP_USER_AGENT },
+    });
+
+    const directUrlRaw = extractMediaFireDirectUrl(
+      typeof pageRes.data === 'string' ? pageRes.data : ''
+    );
+    if (!directUrlRaw) {
+      throw new Error('Could not find a direct download link on that MediaFire page.');
+    }
+
+    const parsedDirect = new URL(directUrlRaw);
+    if (
+      !['http:', 'https:'].includes(parsedDirect.protocol) ||
+      !isAllowedMediaFireHost(parsedDirect.hostname)
+    ) {
+      throw new Error('Extracted MediaFire link failed host safety validation.');
+    }
+
+    const streamRes = await axios.get(parsedDirect.href, {
+      responseType: 'stream',
+      timeout: 90_000,
+      maxRedirects: 5,
+      headers: {
+        'User-Agent': DESKTOP_USER_AGENT,
+        Referer: parsedInput.href,
+      },
+    });
+
+    const contentLength = Number(streamRes.headers?.['content-length'] || 0);
+    if (contentLength > MAX_MEDIAFIRE_BYTES) {
+      streamRes.data.destroy();
+      throw new Error(`File exceeds ${(MAX_MEDIAFIRE_BYTES / 1024 / 1024).toFixed(0)} MB Koyeb safety cap.`);
+    }
+
+    let fileName = decodeURIComponent(path.basename(parsedDirect.pathname) || 'mediafire-file');
+    const disp = String(streamRes.headers?.['content-disposition'] || '');
+    const dispMatch =
+      disp.match(/filename\*=UTF-8''([^;]+)/i) || disp.match(/filename=["']?([^"';]+)["']?/i);
+    if (dispMatch?.[1]) {
+      try {
+        fileName = decodeURIComponent(dispMatch[1].trim());
+      } catch {
+        fileName = dispMatch[1].trim();
+      }
+    }
+    fileName = fileName.replace(/[\\/:*?"<>|]/g, '_').slice(0, 120) || 'mediafire-file';
+
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-mf-'));
+    const outPath = path.join(tempDir, fileName);
+
+    let totalBytes = 0;
+    streamRes.data.on('data', (chunk) => {
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_MEDIAFIRE_BYTES) {
+        streamRes.data.destroy(
+          new Error(`File exceeds ${(MAX_MEDIAFIRE_BYTES / 1024 / 1024).toFixed(0)} MB Koyeb safety cap.`)
+        );
+      }
+    });
+
+    await pipeline(streamRes.data, createWriteStream(outPath));
+    const stat = await fs.stat(outPath);
+    if (stat.size === 0) throw new Error('Downloaded MediaFire file is empty.');
+
+    const mimetype =
+      streamRes.headers?.['content-type']?.split(';')[0]?.trim() || 'application/octet-stream';
+    const sizeMb = (stat.size / 1024 / 1024).toFixed(2);
+    await sock.sendMessage(
+      chatJid,
+      {
+        document: { url: outPath },
+        mimetype,
+        fileName,
+        caption: `📦 *${fileName}*\nSize: ${sizeMb} MB`,
+      },
+      { quoted: msg }
+    );
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[mediafire] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `MediaFire download failed: ${err?.message || 'Error'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -4803,6 +5696,7 @@ async function handleMenuCommand(sock, msg) {
     `   • ${p}ig <Instagram URL>`,
     `   • ${p}fb <Facebook URL>`,
     `   • ${p}gdrive <Drive URL>`,
+    `   • ${p}mediafire <MediaFire URL>`,
     `   • ${p}apk <app name>`,
     `   • ${p}img <query>`,
     `   • ${p}dla [mp3] <URL>`,
@@ -4813,6 +5707,9 @@ async function handleMenuCommand(sock, msg) {
     `   • ${p}take <packname> (reply sticker)`,
     `   • ${p}toimg (reply sticker)`,
     `   • ${p}mp3 (reply vid/audio)`,
+    `   • ${p}rotate left|right|flip (reply media)`,
+    `   • ${p}cut / ${p}trim <start> <end>`,
+    `   • ${p}reverse (reply short vid/audio)`,
     `   • ${p}tts [lang] <text>`,
     ``,
     `3. 👁️ *PRIVACY & ANTI-SPY*`,
@@ -4826,9 +5723,11 @@ async function handleMenuCommand(sock, msg) {
     `4. 🛠️ *UTILITIES & PROFILE*`,
     `   • ${p}fulldp / ${p}fullpp (reply image)`,
     `   • ${p}dp <number | reply | @tag>`,
+    `   • ${p}whois [@user | reply | number]`,
     `   • ${p}trt <lang> <text>`,
     `   • ${p}readmore <top> | <hidden>`,
     `   • ${p}jid`,
+    `   • ${p}gjid`,
     ``,
     `5. 👥 *GROUP ADMIN*`,
     `   • ${p}tagall [text]`,
@@ -5191,6 +6090,11 @@ async function startBot() {
           case 'gdirect':
             await handleGDriveCommand(sock, msg, args);
             break;
+          case 'mediafire':
+          case 'mf':
+          case 'mfire':
+            await handleMediaFireCommand(sock, msg, args);
+            break;
           case 'apk':
             await handleApkCommand(sock, msg, args);
             break;
@@ -5228,6 +6132,17 @@ async function startBot() {
           case 'tomp3':
             await handleToMp3Command(sock, msg);
             break;
+          case 'rotate':
+            await handleRotateCommand(sock, msg, args);
+            break;
+          case 'cut':
+          case 'trim':
+            await handleTrimCommand(sock, msg, args);
+            break;
+          case 'reverse':
+          case 'rev':
+            await handleReverseCommand(sock, msg);
+            break;
           case 'tts':
             await handleTtsCommand(sock, msg, args);
             break;
@@ -5246,8 +6161,14 @@ async function startBot() {
           case 'sts':
             await handleStsCommand(sock, msg);
             break;
+          case 'whois':
+            await handleWhoisCommand(sock, msg, args);
+            break;
           case 'jid':
             await handleJidCommand(sock, msg);
+            break;
+          case 'gjid':
+            await handleGjidCommand(sock, msg);
             break;
           case 'tagall':
             await handleTagCommand(sock, msg, args, false);
