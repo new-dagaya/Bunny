@@ -7,6 +7,7 @@ import makeWASocket, {
   downloadMediaMessage,
   fetchLatestBaileysVersion,
   getAggregateVotesInPollMessage,
+  getContentType,
   jidNormalizedUser,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
@@ -98,9 +99,9 @@ const READMORE_STRING = String.fromCharCode(8206).repeat(4001);
 
 // Bounded in-memory caches
 const messageCache = new Map(); // msgId -> { rawMsg, remoteJid, senderJid, senderName, text, mediaType, mimetype, ptt, timestamp }
-const viewOnceStore = new Map(); // msgId -> { filePath, mediaType, mimetype, ptt, caption, senderName, senderNumber, timestamp }
+const viewOnceCache = new Map(); // msgId -> { buffer, mimetype, mediaType, ptt, caption, sender, senderName, senderNumber, chatJid, binPath, metaPath, timestamp }
 const lidToPnMap = new Map(); // normalized @lid -> normalized @s.whatsapp.net
-const seenEditSignatures = new Set(); // `${targetId}::${newText}` dedup across upsert/update
+const recentEdits = new Set(); // `${targetId}:${newText}` dedup across upsert/update
 const groupNameCache = new Map();
 const savedViewOnceIds = new Set();
 const pollSelectionStore = new Map(); // pollMsgId -> { kind, chatJid, quotedMsg, pollMessage, options, createdAt, processed }
@@ -263,9 +264,9 @@ function getLogJid(sock) {
   return sock?.user?.id ? jidNormalizedUser(sock.user.id) : '';
 }
 
-function unwrapMessage(message) {
-  let current = message;
-  for (let i = 0; i < 6 && current; i += 1) {
+function unwrapMessage(m) {
+  let current = m;
+  for (let i = 0; i < 12 && current && typeof current === 'object'; i += 1) {
     if (current.ephemeralMessage?.message) {
       current = current.ephemeralMessage.message;
     } else if (current.viewOnceMessage?.message) {
@@ -274,10 +275,12 @@ function unwrapMessage(message) {
       current = current.viewOnceMessageV2.message;
     } else if (current.viewOnceMessageV2Extension?.message) {
       current = current.viewOnceMessageV2Extension.message;
-    } else if (current.deviceSentMessage?.message) {
-      current = current.deviceSentMessage.message;
+    } else if (current.editedMessage?.message) {
+      current = current.editedMessage.message;
     } else if (current.documentWithCaptionMessage?.message) {
       current = current.documentWithCaptionMessage.message;
+    } else if (current.deviceSentMessage?.message) {
+      current = current.deviceSentMessage.message;
     } else {
       break;
     }
@@ -2450,10 +2453,31 @@ function sanitizeVoId(msgId) {
     .slice(0, 80);
 }
 
-function getViewOnceDiskPath(msgId) {
+function getViewOnceDiskPaths(msgId) {
   const safeId = sanitizeVoId(msgId);
-  if (!safeId) return '';
-  return path.join(os.tmpdir(), `vo_${safeId}.bin`);
+  if (!safeId) return { binPath: '', metaPath: '' };
+  const base = path.join(os.tmpdir(), `vo_${safeId}`);
+  return { binPath: `${base}.bin`, metaPath: `${base}.json` };
+}
+
+function isViewOnceMsg(rawMsg, depth = 0) {
+  if (!rawMsg || typeof rawMsg !== 'object' || depth > 12) return false;
+  if (rawMsg.viewOnceMessage || rawMsg.viewOnceMessageV2 || rawMsg.viewOnceMessageV2Extension) {
+    return true;
+  }
+  for (const wrapper of UNWRAP_VIEW_ONCE_CONTAINERS) {
+    const inner = rawMsg[wrapper]?.message;
+    if (inner && typeof inner === 'object' && isViewOnceMsg(inner, depth + 1)) {
+      return true;
+    }
+  }
+  const inner = unwrapMessage(rawMsg);
+  if (!inner || typeof inner !== 'object') return false;
+  return Boolean(
+    inner.imageMessage?.viewOnce === true ||
+      inner.videoMessage?.viewOnce === true ||
+      inner.audioMessage?.viewOnce === true
+  );
 }
 
 function extractViewOnceMedia(msgContent, wasViewOnceWrapped = false, depth = 0) {
@@ -2526,33 +2550,45 @@ async function sendMediaBufferUnlocked(
 }
 
 async function saveViewOnceEntry(msgId, entry, buffer) {
-  const filePath = getViewOnceDiskPath(msgId);
-  if (filePath && buffer?.length) {
-    await fs.writeFile(filePath, buffer).catch((err) => {
-      console.warn('[view-once] Disk cache write failed:', err?.message || err);
+  const { binPath, metaPath } = getViewOnceDiskPaths(msgId);
+  const metadata = {
+    mimetype: entry.mimetype,
+    mediaType: entry.mediaType,
+    ptt: Boolean(entry.ptt),
+    caption: entry.caption || '',
+    sender: entry.sender || entry.senderNumber || 'Unknown',
+    senderName: entry.senderName || 'Unknown Contact',
+    senderNumber: entry.senderNumber || 'Unknown',
+    chatJid: entry.chatJid || '',
+    timestamp: Date.now(),
+  };
+
+  if (binPath && buffer?.length) {
+    await fs.writeFile(binPath, buffer).catch((err) => {
+      console.warn('[view-once] Disk buffer write failed:', err?.message || err);
+    });
+  }
+  if (metaPath) {
+    await fs.writeFile(metaPath, JSON.stringify(metadata), 'utf8').catch((err) => {
+      console.warn('[view-once] Disk metadata write failed:', err?.message || err);
     });
   }
 
-  if (viewOnceStore.has(msgId)) viewOnceStore.delete(msgId);
-  viewOnceStore.set(msgId, {
-    filePath,
-    mediaType: entry.mediaType,
-    mimetype: entry.mimetype,
-    ptt: Boolean(entry.ptt),
-    caption: entry.caption || '',
-    senderName: entry.senderName || 'Unknown Contact',
-    senderNumber: entry.senderNumber || 'Unknown',
-    timestamp: Date.now(),
+  if (viewOnceCache.has(msgId)) viewOnceCache.delete(msgId);
+  viewOnceCache.set(msgId, {
+    buffer,
+    ...metadata,
+    binPath,
+    metaPath,
   });
 
-  // Evict oldest entries beyond MAX_VIEW_ONCE_CACHE and delete old /tmp/vo_* files
-  while (viewOnceStore.size > MAX_VIEW_ONCE_CACHE) {
-    const oldestKey = viewOnceStore.keys().next().value;
-    const oldestEntry = viewOnceStore.get(oldestKey);
-    viewOnceStore.delete(oldestKey);
-    if (oldestEntry?.filePath) {
-      fs.unlink(oldestEntry.filePath).catch(() => {});
-    }
+  // Evict oldest entries beyond MAX_VIEW_ONCE_CACHE (100) and remove old /tmp/vo_* files
+  while (viewOnceCache.size > MAX_VIEW_ONCE_CACHE) {
+    const oldestKey = viewOnceCache.keys().next().value;
+    const oldestEntry = viewOnceCache.get(oldestKey);
+    viewOnceCache.delete(oldestKey);
+    if (oldestEntry?.binPath) fs.unlink(oldestEntry.binPath).catch(() => {});
+    if (oldestEntry?.metaPath) fs.unlink(oldestEntry.metaPath).catch(() => {});
   }
 }
 
@@ -2560,53 +2596,85 @@ async function handleViewOnceMessage(sock, msg) {
   if (!msg?.key?.id || !msg?.message) return;
   const remoteJid = msg.key.remoteJid;
   if (!remoteJid || remoteJid === 'status@broadcast') return;
-
-  const detected = extractViewOnceMedia(msg.message);
-  if (!detected) return;
+  if (!isViewOnceMsg(msg.message)) return;
 
   const msgId = msg.key.id;
+  const inner = unwrapMessage(msg.message);
+  if (!inner || typeof inner !== 'object') return;
+
+  const contentType = getContentType(inner);
+  let mediaType = null;
+  let mediaNode = null;
+  if (contentType === 'imageMessage' || inner.imageMessage) {
+    mediaType = 'image';
+    mediaNode = inner.imageMessage;
+  } else if (contentType === 'videoMessage' || inner.videoMessage) {
+    mediaType = 'video';
+    mediaNode = inner.videoMessage;
+  } else if (contentType === 'audioMessage' || inner.audioMessage) {
+    mediaType = 'audio';
+    mediaNode = inner.audioMessage;
+  }
+  if (!mediaType || !mediaNode) return;
+
   const senderName = msg.pushName?.trim() || 'Unknown Contact';
   const senderNumber = resolveSenderNumber(resolveSenderJid(msg), msg.key);
-  const mediaType = detected.mediaType;
-  const mediaNode = detected.mediaContent;
+  const sender = `${senderName} (${senderNumber})`;
   const mimetype =
-    mediaNode?.mimetype ||
+    mediaNode.mimetype ||
     (mediaType === 'image'
       ? 'image/jpeg'
       : mediaType === 'video'
         ? 'video/mp4'
         : 'audio/ogg; codecs=opus');
-  const ptt = Boolean(mediaNode?.ptt);
-  const originalCaption = mediaNode?.caption?.trim() || '';
+  const ptt = Boolean(mediaNode.ptt);
+  const originalCaption = mediaNode.caption?.trim() || '';
 
-  // IMMEDIATELY decrypt & cache buffer on disk + viewOnceStore (even when fromMe === true)
-  let buffer = null;
-  const existing = viewOnceStore.get(msgId);
-  if (existing?.filePath && existsSync(existing.filePath)) {
-    buffer = await fs.readFile(existing.filePath).catch(() => null);
+  // Reuse already-downloaded buffer if present in cache/disk
+  let buffer = viewOnceCache.get(msgId)?.buffer || null;
+  if (!buffer || buffer.length === 0) {
+    const { binPath } = getViewOnceDiskPaths(msgId);
+    if (binPath && existsSync(binPath)) {
+      buffer = await fs.readFile(binPath).catch(() => null);
+    }
   }
 
+  // IMMEDIATELY download decrypted media via Baileys v7 downloadMediaMessage
   if (!buffer || buffer.length === 0) {
     try {
-      const stream = await downloadContentFromMessage(mediaNode, mediaType);
-      buffer = await streamToBuffer(stream);
+      const normalizedMsg = { key: msg.key, message: inner };
+      buffer = await downloadMediaMessage(
+        normalizedMsg,
+        'buffer',
+        {},
+        { logger: console, reuploadRequest: sock.updateMediaMessage }
+      );
       if (buffer && buffer.length > 0) {
         await saveViewOnceEntry(
           msgId,
-          { mediaType, mimetype, ptt, caption: originalCaption, senderName, senderNumber },
+          {
+            mimetype,
+            mediaType,
+            ptt,
+            caption: originalCaption,
+            sender,
+            senderName,
+            senderNumber,
+            chatJid: remoteJid,
+          },
           buffer
         );
       }
     } catch (err) {
-      console.error(`[view-once] Immediate download failed for ${msgId}:`, err?.message || err);
+      console.error(`[view-once] downloadMediaMessage failed for ${msgId}:`, err?.message || err);
       return;
     }
   }
 
   if (!buffer || buffer.length === 0) return;
 
-  // Auto View-Once forward to LOG_JID (default ON, skip self-sent echoes)
-  if (!AUTO_VIEW_ONCE_ENABLED || msg.key.fromMe) return;
+  // Auto View-Once forward to LOG_JID (default true; deduplicated per message ID)
+  if (!AUTO_VIEW_ONCE_ENABLED) return;
   const logJid = getLogJid(sock);
   if (!logJid) return;
 
@@ -2619,7 +2687,7 @@ async function handleViewOnceMessage(sock, msg) {
   const chatLabel = await getChatLabel(sock, remoteJid);
   const captionLines = [
     '*Saved View-Once Media*',
-    `From: ${senderName} (${senderNumber})`,
+    `From: ${sender}`,
     `Chat: ${chatLabel}`,
   ];
   if (originalCaption) captionLines.push('', originalCaption);
@@ -2635,7 +2703,7 @@ async function handleViewOnceMessage(sock, msg) {
       captionLines.join('\n')
     );
     if (!ok) savedViewOnceIds.delete(msgId);
-    if (ok) console.log(`[view-once] Auto-saved ${mediaType} from ${senderName} (${senderNumber})`);
+    if (ok) console.log(`[view-once] Auto-saved ${mediaType} from ${sender}`);
   } catch (err) {
     savedViewOnceIds.delete(msgId);
     console.error(`[view-once] Auto-forward failed from ${senderNumber}:`, err?.message || err);
@@ -2644,7 +2712,8 @@ async function handleViewOnceMessage(sock, msg) {
 
 async function handleManualViewOnceCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
-  const contextInfo = extractContextInfo(msg.message);
+  const contextInfo =
+    msg.message?.extendedTextMessage?.contextInfo || extractContextInfo(msg.message);
   const stanzaId = contextInfo?.stanzaId;
   const quotedRaw = contextInfo?.quotedMessage;
 
@@ -2654,33 +2723,56 @@ async function handleManualViewOnceCommand(sock, msg) {
   let caption = '';
   let buffer = null;
 
-  // 1. Check in-memory viewOnceStore and /tmp/vo_${stanzaId}.bin FIRST
+  // 1. Check in-memory viewOnceCache first, then /tmp/vo_<stanzaId>.bin + .json sidecar
   if (stanzaId) {
-    const cached = viewOnceStore.get(stanzaId);
-    const diskPath = cached?.filePath || getViewOnceDiskPath(stanzaId);
-    if (diskPath && existsSync(diskPath)) {
-      buffer = await fs.readFile(diskPath).catch(() => null);
-    }
-    if (cached && buffer && buffer.length > 0) {
+    const cached = viewOnceCache.get(stanzaId);
+    if (cached?.buffer && cached.buffer.length > 0) {
+      buffer = cached.buffer;
       mediaType = cached.mediaType;
       mimetype = cached.mimetype;
-      ptt = cached.ptt;
-      caption = cached.caption;
-    } else if (buffer && buffer.length > 0 && quotedRaw) {
-      const detectedFromQuote = extractViewOnceMedia(quotedRaw);
-      if (detectedFromQuote) {
-        mediaType = detectedFromQuote.mediaType;
-        mimetype = detectedFromQuote.mediaContent?.mimetype || '';
-        ptt = Boolean(detectedFromQuote.mediaContent?.ptt);
-        caption = detectedFromQuote.mediaContent?.caption?.trim() || '';
+      ptt = Boolean(cached.ptt);
+      caption = cached.caption || '';
+    } else {
+      const { binPath, metaPath } = getViewOnceDiskPaths(stanzaId);
+      if (binPath && existsSync(binPath)) {
+        buffer = await fs.readFile(binPath).catch(() => null);
+      }
+      if (metaPath && existsSync(metaPath)) {
+        try {
+          const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+          mediaType = meta.mediaType || null;
+          mimetype = meta.mimetype || '';
+          ptt = Boolean(meta.ptt);
+          caption = meta.caption || '';
+        } catch {
+          // Ignore malformed sidecar
+        }
+      }
+      if (buffer && buffer.length > 0 && !mediaType && quotedRaw) {
+        const innerQuote = unwrapMessage(quotedRaw);
+        const qt = getContentType(innerQuote);
+        if (qt === 'imageMessage' || innerQuote?.imageMessage) {
+          mediaType = 'image';
+          mimetype = mimetype || innerQuote.imageMessage?.mimetype || 'image/jpeg';
+          caption = caption || innerQuote.imageMessage?.caption?.trim() || '';
+        } else if (qt === 'videoMessage' || innerQuote?.videoMessage) {
+          mediaType = 'video';
+          mimetype = mimetype || innerQuote.videoMessage?.mimetype || 'video/mp4';
+          caption = caption || innerQuote.videoMessage?.caption?.trim() || '';
+        } else if (qt === 'audioMessage' || innerQuote?.audioMessage) {
+          mediaType = 'audio';
+          mimetype = mimetype || innerQuote.audioMessage?.mimetype || 'audio/ogg; codecs=opus';
+          ptt = Boolean(innerQuote.audioMessage?.ptt);
+        }
       }
     }
   }
 
-  // 2. Only if not cached, try extractViewOnceMedia(quotedMessage) + downloadContentFromMessage
+  // 2. Fallback: download directly from quoted view-once object via downloadMediaMessage
   if (!buffer || buffer.length === 0 || !mediaType) {
+    const innerQuote = unwrapMessage(quotedRaw);
     const detected = extractViewOnceMedia(quotedRaw);
-    if (!detected) {
+    if (!detected && !isViewOnceMsg(quotedRaw)) {
       await sock.sendMessage(
         chatJid,
         { text: `Please reply to a View-Once photo, video, or audio with ${COMMAND_PREFIX}vv.` },
@@ -2688,23 +2780,70 @@ async function handleManualViewOnceCommand(sock, msg) {
       );
       return;
     }
+
+    const fallbackType =
+      detected?.mediaType ||
+      (innerQuote?.imageMessage
+        ? 'image'
+        : innerQuote?.videoMessage
+          ? 'video'
+          : innerQuote?.audioMessage
+            ? 'audio'
+            : null);
+    const fallbackNode = detected?.mediaContent || (fallbackType ? innerQuote?.[`${fallbackType}Message`] : null);
+    if (!fallbackType || !fallbackNode) {
+      await sock.sendMessage(
+        chatJid,
+        { text: `Please reply to a View-Once photo, video, or audio with ${COMMAND_PREFIX}vv.` },
+        { quoted: msg }
+      );
+      return;
+    }
+
     try {
-      const stream = await downloadContentFromMessage(detected.mediaContent, detected.mediaType);
-      buffer = await streamToBuffer(stream);
+      const normalizedQuote = {
+        key: {
+          remoteJid: contextInfo?.remoteJid || chatJid,
+          id: stanzaId || msg.key.id,
+          participant: contextInfo?.participant || undefined,
+        },
+        message: innerQuote || { [`${fallbackType}Message`]: fallbackNode },
+      };
+      buffer = await downloadMediaMessage(
+        normalizedQuote,
+        'buffer',
+        {},
+        { logger: console, reuploadRequest: sock.updateMediaMessage }
+      );
       if (!buffer || buffer.length === 0) throw new Error('Downloaded media buffer is empty.');
-      mediaType = detected.mediaType;
-      mimetype = detected.mediaContent?.mimetype || '';
-      ptt = Boolean(detected.mediaContent?.ptt);
-      caption = detected.mediaContent?.caption?.trim() || '';
+      mediaType = fallbackType;
+      mimetype =
+        fallbackNode.mimetype ||
+        (mediaType === 'image'
+          ? 'image/jpeg'
+          : mediaType === 'video'
+            ? 'video/mp4'
+            : 'audio/ogg; codecs=opus');
+      ptt = Boolean(fallbackNode.ptt);
+      caption = fallbackNode.caption?.trim() || '';
       if (stanzaId) {
         await saveViewOnceEntry(
           stanzaId,
-          { mediaType, mimetype, ptt, caption, senderName: 'Unknown', senderNumber: 'Unknown' },
+          {
+            mimetype,
+            mediaType,
+            ptt,
+            caption,
+            sender: 'Unknown',
+            senderName: 'Unknown Contact',
+            senderNumber: 'Unknown',
+            chatJid,
+          },
           buffer
         );
       }
     } catch (err) {
-      console.error('[vv] Fallback download failed:', err?.message || err);
+      console.error('[vv] Fallback downloadMediaMessage failed:', err?.message || err);
       await sock
         .sendMessage(
           chatJid,
@@ -2744,7 +2883,7 @@ async function handleManualViewOnceCommand(sock, msg) {
 // ---------------------------------------------------------------------------
 function cacheIncomingMessage(msg) {
   if (!msg?.key?.id || !msg?.key?.remoteJid) return;
-  if (msg.key.fromMe || msg.key.remoteJid === 'status@broadcast') return;
+  if (msg.key.remoteJid === 'status@broadcast') return;
 
   const unwrapped = unwrapMessage(msg.message);
   if (!unwrapped || unwrapped.protocolMessage || unwrapped.reactionMessage) return;
@@ -2882,15 +3021,22 @@ function extractEditPayload(rawMessage, fallbackKey) {
 
   const proto =
     rawMessage.protocolMessage ||
-    rawMessage.ephemeralMessage?.message?.protocolMessage ||
     rawMessage.editedMessage?.message?.protocolMessage ||
-    unwrapMessage(rawMessage)?.protocolMessage;
+    rawMessage.ephemeralMessage?.message?.protocolMessage;
 
   if (
     proto &&
     (proto.type === 14 || proto.type === 'MESSAGE_EDIT' || proto.editedMessage)
   ) {
-    const newText = extractText(proto.editedMessage);
+    const unwrappedEdited = unwrapMessage(proto.editedMessage);
+    const newText = (
+      unwrappedEdited?.conversation ||
+      unwrappedEdited?.extendedTextMessage?.text ||
+      unwrappedEdited?.imageMessage?.caption ||
+      unwrappedEdited?.videoMessage?.caption ||
+      extractText(proto.editedMessage) ||
+      ''
+    ).trim();
     const targetId = proto.key?.id || fallbackKey?.id;
     if (targetId && newText) {
       return {
@@ -2902,34 +3048,20 @@ function extractEditPayload(rawMessage, fallbackKey) {
     }
   }
 
-  if (rawMessage.editedMessage) {
-    const newText = extractText(rawMessage.editedMessage);
-    const targetId =
-      rawMessage.editedMessage?.message?.protocolMessage?.key?.id || fallbackKey?.id;
-    if (targetId && newText) {
-      return {
-        targetId,
-        newText,
-        remoteJid: fallbackKey?.remoteJid,
-        targetKey: fallbackKey,
-      };
-    }
-  }
-
   return null;
 }
 
 async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
-  if (!msgKey || msgKey.fromMe) return;
+  if (!msgKey || !rawMessage) return;
   const edit = extractEditPayload(rawMessage, msgKey);
   if (!edit) return;
 
-  // Deduplicate across messages.upsert & messages.update
-  const signature = `${edit.targetId}::${edit.newText}`;
-  if (seenEditSignatures.has(signature)) return;
-  seenEditSignatures.add(signature);
-  while (seenEditSignatures.size > MAX_EDIT_DEDUP) {
-    seenEditSignatures.delete(seenEditSignatures.values().next().value);
+  // Deduplicate across messages.upsert & messages.update using recentEdits Set
+  const signature = `${edit.targetId}:${edit.newText}`;
+  if (recentEdits.has(signature)) return;
+  recentEdits.add(signature);
+  while (recentEdits.size > MAX_EDIT_DEDUP) {
+    recentEdits.delete(recentEdits.values().next().value);
   }
 
   const logJid = getLogJid(sock);
@@ -2937,17 +3069,10 @@ async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
 
   const cached = messageCache.get(edit.targetId);
   const senderJid = cached?.senderJid || resolveSenderJid({ key: edit.targetKey || msgKey });
-  const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
-  const ownerLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
-  const senderNorm = senderJid ? jidNormalizedUser(senderJid) : '';
-  if (senderNorm && ((ownerJid && senderNorm === ownerJid) || (ownerLid && senderNorm === ownerLid))) {
-    return;
-  }
-
-  const originalText = cached?.text || '(original message not in cache)';
+  const originalText = cached?.text || '(Original text not in cache)';
   if (cached && cached.text === edit.newText) return;
 
-  // Update cache with new text so subsequent edits show proper before/after
+  // Update messageCache with new text so consecutive edits are also tracked
   if (cached) {
     cached.text = edit.newText;
     cached.timestamp = Date.now();
@@ -2957,8 +3082,8 @@ async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
       remoteJid: edit.remoteJid || msgKey.remoteJid,
       chatJid: edit.remoteJid || msgKey.remoteJid,
       senderJid,
-      pushName: pushName?.trim() || 'Unknown Contact',
-      senderName: pushName?.trim() || 'Unknown Contact',
+      pushName: pushName?.trim() || (msgKey.fromMe ? 'You' : 'Unknown Contact'),
+      senderName: pushName?.trim() || (msgKey.fromMe ? 'You' : 'Unknown Contact'),
       text: edit.newText,
       mediaType: null,
       mimetype: null,
@@ -2967,7 +3092,8 @@ async function handleEditedMessage(sock, rawMessage, msgKey, pushName) {
     });
   }
 
-  const senderName = cached?.pushName || pushName?.trim() || 'Unknown Contact';
+  const senderName =
+    cached?.pushName || pushName?.trim() || (msgKey.fromMe ? 'You' : 'Unknown Contact');
   const senderNumber = resolveSenderNumber(senderJid, edit.targetKey || msgKey);
   const chatLabel = await getChatLabel(sock, cached?.chatJid || edit.remoteJid || msgKey.remoteJid);
 
@@ -4555,25 +4681,21 @@ async function startBot() {
             message: update.message,
             pushName: update.pushName,
           });
-        }
 
-        if (key.fromMe) continue;
-
-        if (update?.message) {
+          // Check edits on ALL updates (including fromMe edits)
           const updProto =
             update.message.protocolMessage ||
-            update.message.ephemeralMessage?.message?.protocolMessage ||
-            unwrapMessage(update.message)?.protocolMessage;
+            update.message.editedMessage?.message?.protocolMessage ||
+            update.message.ephemeralMessage?.message?.protocolMessage;
           if (
-            update.message.editedMessage ||
-            (updProto &&
-              (updProto.type === 14 ||
-                updProto.type === 'MESSAGE_EDIT' ||
-                updProto.editedMessage))
+            updProto &&
+            (updProto.type === 14 || updProto.type === 'MESSAGE_EDIT' || updProto.editedMessage)
           ) {
             await handleEditedMessage(sock, update.message, key, update.pushName);
           }
         }
+
+        if (key.fromMe) continue;
 
         if (update?.messageStubType === 68 || update?.message === null) {
           await recoverDeletedMessage(sock, key);
@@ -4584,7 +4706,7 @@ async function startBot() {
     }
   });
 
-  // Main listener: view-once capture, statuses, revocations, edits, cache, anti-link & commands
+  // Main listener: view-once capture, anti-edit, statuses, revocations, cache, anti-link & commands
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
     if (!Array.isArray(messages)) return;
 
@@ -4595,8 +4717,8 @@ async function startBot() {
         recordLidMapping(msg.key);
         const remoteJid = msg.key.remoteJid;
 
-        // 0. Auto View-Once Capture & Saver FIRST (BEFORE any fromMe or command filter)
-        if (remoteJid !== 'status@broadcast') {
+        // 0. VIEW-ONCE CAPTURE & AUTO-SAVE AT THE VERY TOP (BEFORE any fromMe, isGroup, or command filter)
+        if (remoteJid !== 'status@broadcast' && isViewOnceMsg(msg.message)) {
           await handleViewOnceMessage(sock, msg);
         }
 
@@ -4606,32 +4728,31 @@ async function startBot() {
           continue;
         }
 
-        // 2. Anti-Delete (protocolMessage type 0 / REVOKE) & Anti-Edit (type 14 / MESSAGE_EDIT / editedMessage)
-        const protocolMsg =
+        // 2. Anti-Edit (BEFORE any fromMe skip, so edits from both you and others are logged)
+        const proto =
           msg.message?.protocolMessage ||
-          msg.message?.ephemeralMessage?.message?.protocolMessage ||
-          unwrapMessage(msg.message)?.protocolMessage;
-        if (protocolMsg && (protocolMsg.type === 0 || protocolMsg.type === 'REVOKE')) {
-          if (!msg.key.fromMe) {
-            await recoverDeletedMessage(sock, protocolMsg.key || msg.key);
-          }
-          continue;
-        }
+          msg.message?.editedMessage?.message?.protocolMessage ||
+          msg.message?.ephemeralMessage?.message?.protocolMessage;
         if (
-          msg.message?.editedMessage ||
-          (protocolMsg &&
-            (protocolMsg.type === 14 ||
-              protocolMsg.type === 'MESSAGE_EDIT' ||
-              protocolMsg.editedMessage))
+          proto &&
+          (proto.type === 14 || proto.type === 'MESSAGE_EDIT' || proto.editedMessage)
         ) {
           await handleEditedMessage(sock, msg.message, msg.key, msg.pushName);
           continue;
         }
 
-        // 3. Cache incoming non-self messages (capped at 2,000)
+        // 3. Anti-Delete (protocolMessage type 0 / REVOKE)
+        if (proto && (proto.type === 0 || proto.type === 'REVOKE')) {
+          if (!msg.key.fromMe) {
+            await recoverDeletedMessage(sock, proto.key || msg.key);
+          }
+          continue;
+        }
+
+        // 4. Cache ALL incoming normal text/caption messages (including fromMe === true) for Anti-Edit/Anti-Delete
         cacheIncomingMessage(msg);
 
-        // 4. Only run Anti-Link & commands on live 'notify' events
+        // 5. Only run Anti-Link & commands on live 'notify' events
         if (type !== 'notify') continue;
 
         const text = extractText(msg.message);
