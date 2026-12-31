@@ -2937,17 +2937,49 @@ async function sendMediaBufferUnlocked(
   return true;
 }
 
+function cacheViewOnceRawRef(msgId, meta, rawMsg) {
+  if (!msgId || !rawMsg) return;
+  const existing = viewOnceCache.get(msgId);
+  const { binPath, metaPath } = getViewOnceDiskPaths(msgId);
+  const merged = {
+    buffer: existing?.buffer || null,
+    rawMsg,
+    mimetype: meta.mimetype || existing?.mimetype || '',
+    mediaType: meta.mediaType || existing?.mediaType || null,
+    ptt: Boolean(meta.ptt ?? existing?.ptt),
+    caption: meta.caption || existing?.caption || '',
+    sender: meta.sender || existing?.sender || 'Unknown',
+    senderName: meta.senderName || existing?.senderName || 'Unknown Contact',
+    senderNumber: meta.senderNumber || existing?.senderNumber || 'Unknown',
+    chatJid: meta.chatJid || existing?.chatJid || '',
+    timestamp: existing?.timestamp || Date.now(),
+    binPath: existing?.binPath || binPath,
+    metaPath: existing?.metaPath || metaPath,
+  };
+  if (viewOnceCache.has(msgId)) viewOnceCache.delete(msgId);
+  viewOnceCache.set(msgId, merged);
+
+  while (viewOnceCache.size > MAX_VIEW_ONCE_CACHE) {
+    const oldestKey = viewOnceCache.keys().next().value;
+    const oldestEntry = viewOnceCache.get(oldestKey);
+    viewOnceCache.delete(oldestKey);
+    if (oldestEntry?.binPath) fs.unlink(oldestEntry.binPath).catch(() => {});
+    if (oldestEntry?.metaPath) fs.unlink(oldestEntry.metaPath).catch(() => {});
+  }
+}
+
 async function saveViewOnceEntry(msgId, entry, buffer) {
+  const existing = viewOnceCache.get(msgId);
   const { binPath, metaPath } = getViewOnceDiskPaths(msgId);
   const metadata = {
-    mimetype: entry.mimetype,
-    mediaType: entry.mediaType,
-    ptt: Boolean(entry.ptt),
-    caption: entry.caption || '',
-    sender: entry.sender || entry.senderNumber || 'Unknown',
-    senderName: entry.senderName || 'Unknown Contact',
-    senderNumber: entry.senderNumber || 'Unknown',
-    chatJid: entry.chatJid || '',
+    mimetype: entry.mimetype || existing?.mimetype || '',
+    mediaType: entry.mediaType || existing?.mediaType || null,
+    ptt: Boolean(entry.ptt ?? existing?.ptt),
+    caption: entry.caption || existing?.caption || '',
+    sender: entry.sender || existing?.sender || entry.senderNumber || 'Unknown',
+    senderName: entry.senderName || existing?.senderName || 'Unknown Contact',
+    senderNumber: entry.senderNumber || existing?.senderNumber || 'Unknown',
+    chatJid: entry.chatJid || existing?.chatJid || '',
     timestamp: Date.now(),
   };
 
@@ -2965,6 +2997,7 @@ async function saveViewOnceEntry(msgId, entry, buffer) {
   if (viewOnceCache.has(msgId)) viewOnceCache.delete(msgId);
   viewOnceCache.set(msgId, {
     buffer,
+    rawMsg: entry.rawMsg || existing?.rawMsg || null,
     ...metadata,
     binPath,
     metaPath,
@@ -3002,6 +3035,22 @@ async function handleViewOnceMessage(sock, msg) {
         : 'audio/ogg; codecs=opus');
   const ptt = Boolean(mediaNode.ptt);
   const originalCaption = mediaNode.caption?.trim() || '';
+
+  // Immediately cache FULL raw message (mediaKey, directPath, url) BEFORE WhatsApp strips quotedMessage or download runs
+  cacheViewOnceRawRef(
+    msgId,
+    {
+      mimetype,
+      mediaType,
+      ptt,
+      caption: originalCaption,
+      sender,
+      senderName,
+      senderNumber,
+      chatJid: remoteJid,
+    },
+    msg
+  );
 
   // Reuse already-downloaded buffer if present in cache/disk
   let buffer = viewOnceCache.get(msgId)?.buffer || null;
@@ -3049,6 +3098,7 @@ async function handleViewOnceMessage(sock, msg) {
         await saveViewOnceEntry(
           msgId,
           {
+            rawMsg: msg,
             mimetype,
             mediaType,
             ptt,
@@ -3106,6 +3156,154 @@ async function handleViewOnceMessage(sock, msg) {
   }
 }
 
+async function resolveViewOnceById(sock, targetId, quotedRaw = null, fallbackKey = null, fallbackChatJid = '') {
+  let mediaType = null;
+  let mimetype = '';
+  let ptt = false;
+  let caption = '';
+  let buffer = null;
+
+  // 1. Check in-memory viewOnceCache first, then /tmp/vo_<id>.bin + .json sidecar
+  if (targetId) {
+    const cached = viewOnceCache.get(targetId);
+    if (cached?.buffer && cached.buffer.length > 0) {
+      return {
+        buffer: cached.buffer,
+        mediaType: cached.mediaType,
+        mimetype: cached.mimetype,
+        ptt: Boolean(cached.ptt),
+        caption: cached.caption || '',
+      };
+    }
+
+    const { binPath, metaPath } = getViewOnceDiskPaths(targetId);
+    if (binPath && existsSync(binPath)) {
+      buffer = await fs.readFile(binPath).catch(() => null);
+    }
+    if (metaPath && existsSync(metaPath)) {
+      try {
+        const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+        mediaType = meta.mediaType || null;
+        mimetype = meta.mimetype || '';
+        ptt = Boolean(meta.ptt);
+        caption = meta.caption || '';
+      } catch {
+        // Ignore malformed sidecar
+      }
+    }
+    if (buffer && buffer.length > 0 && !mediaType && quotedRaw) {
+      const innerQuote = unwrapMessage(quotedRaw);
+      const qt = getContentType(innerQuote);
+      if (qt === 'imageMessage' || innerQuote?.imageMessage) {
+        mediaType = 'image';
+        mimetype = mimetype || innerQuote.imageMessage?.mimetype || 'image/jpeg';
+        caption = caption || innerQuote.imageMessage?.caption?.trim() || '';
+      } else if (qt === 'videoMessage' || innerQuote?.videoMessage) {
+        mediaType = 'video';
+        mimetype = mimetype || innerQuote.videoMessage?.mimetype || 'video/mp4';
+        caption = caption || innerQuote.videoMessage?.caption?.trim() || '';
+      } else if (qt === 'audioMessage' || innerQuote?.audioMessage) {
+        mediaType = 'audio';
+        mimetype = mimetype || innerQuote.audioMessage?.mimetype || 'audio/ogg; codecs=opus';
+        ptt = Boolean(innerQuote.audioMessage?.ptt);
+      }
+    }
+    if (buffer && buffer.length > 0 && mediaType) {
+      return { buffer, mediaType, mimetype, ptt, caption };
+    }
+  }
+
+  // 2. Fallback: extract image/video/audio from viewOnceCache rawMsg, messageCache rawMsg, or quotedMessage
+  const voRaw = targetId ? viewOnceCache.get(targetId)?.rawMsg : null;
+  const cachedRaw = voRaw || (targetId ? messageCache.get(targetId)?.rawMsg : null);
+  const innerCached = cachedRaw?.message ? unwrapMessage(cachedRaw.message) : null;
+  const innerQuote = quotedRaw ? unwrapMessage(quotedRaw) : null;
+
+  const pickMediaNode = (obj) => {
+    if (!obj || typeof obj !== 'object') return null;
+    if (obj.imageMessage) return { mediaType: 'image', node: obj.imageMessage, msgKey: 'imageMessage' };
+    if (obj.videoMessage) return { mediaType: 'video', node: obj.videoMessage, msgKey: 'videoMessage' };
+    if (obj.audioMessage) return { mediaType: 'audio', node: obj.audioMessage, msgKey: 'audioMessage' };
+    return null;
+  };
+
+  const hasMediaLocator = (entry) =>
+    Boolean(entry?.node?.url || entry?.node?.directPath || entry?.node?.mediaKey);
+
+  const cachedMedia = pickMediaNode(innerCached);
+  const quotedMedia = pickMediaNode(innerQuote);
+  const picked =
+    (cachedMedia && hasMediaLocator(cachedMedia) ? cachedMedia : null) ||
+    (quotedMedia && hasMediaLocator(quotedMedia) ? quotedMedia : null) ||
+    cachedMedia ||
+    quotedMedia;
+
+  if (!picked || !picked.node) return null;
+
+  const mediaNode = picked.node;
+  const targetType = picked.mediaType;
+  const msgKey = picked.msgKey;
+
+  try {
+    const stream = await downloadContentFromMessage(mediaNode, targetType);
+    buffer = await streamToBuffer(stream);
+  } catch (streamErr) {
+    console.warn(
+      '[vv] downloadContentFromMessage failed, retrying downloadMediaMessage reupload:',
+      streamErr?.message || streamErr
+    );
+    const reuploadObj = {
+      key: {
+        remoteJid: cachedRaw?.key?.remoteJid || fallbackKey?.remoteJid || fallbackChatJid,
+        id: targetId || fallbackKey?.id,
+        participant: cachedRaw?.key?.participant || fallbackKey?.participant || undefined,
+      },
+      message: {
+        [msgKey]: mediaNode,
+      },
+    };
+    buffer = await downloadMediaMessage(
+      reuploadObj,
+      'buffer',
+      {},
+      { logger, reuploadRequest: sock.updateMediaMessage }
+    );
+  }
+
+  if (!buffer || buffer.length === 0) throw new Error('Downloaded media buffer is empty.');
+
+  mediaType = targetType;
+  mimetype =
+    mediaNode.mimetype ||
+    (mediaType === 'image'
+      ? 'image/jpeg'
+      : mediaType === 'video'
+        ? 'video/mp4'
+        : 'audio/ogg; codecs=opus');
+  ptt = Boolean(mediaNode.ptt);
+  caption = mediaNode.caption?.trim() || '';
+
+  if (targetId) {
+    await saveViewOnceEntry(
+      targetId,
+      {
+        rawMsg: cachedRaw || null,
+        mimetype,
+        mediaType,
+        ptt,
+        caption,
+        sender: 'Unknown',
+        senderName: 'Unknown Contact',
+        senderNumber: 'Unknown',
+        chatJid: fallbackChatJid,
+      },
+      buffer
+    );
+  }
+
+  return { buffer, mediaType, mimetype, ptt, caption };
+}
+
 async function handleManualViewOnceCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   const contextInfo =
@@ -3113,176 +3311,51 @@ async function handleManualViewOnceCommand(sock, msg) {
   const stanzaId = contextInfo?.stanzaId;
   const quotedRaw = contextInfo?.quotedMessage;
 
-  let mediaType = null;
-  let mimetype = '';
-  let ptt = false;
-  let caption = '';
-  let buffer = null;
-
-  // 1. Check in-memory viewOnceCache first, then /tmp/vo_<stanzaId>.bin + .json sidecar
-  if (stanzaId) {
-    const cached = viewOnceCache.get(stanzaId);
-    if (cached?.buffer && cached.buffer.length > 0) {
-      buffer = cached.buffer;
-      mediaType = cached.mediaType;
-      mimetype = cached.mimetype;
-      ptt = Boolean(cached.ptt);
-      caption = cached.caption || '';
-    } else {
-      const { binPath, metaPath } = getViewOnceDiskPaths(stanzaId);
-      if (binPath && existsSync(binPath)) {
-        buffer = await fs.readFile(binPath).catch(() => null);
-      }
-      if (metaPath && existsSync(metaPath)) {
-        try {
-          const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
-          mediaType = meta.mediaType || null;
-          mimetype = meta.mimetype || '';
-          ptt = Boolean(meta.ptt);
-          caption = meta.caption || '';
-        } catch {
-          // Ignore malformed sidecar
-        }
-      }
-      if (buffer && buffer.length > 0 && !mediaType && quotedRaw) {
-        const innerQuote = unwrapMessage(quotedRaw);
-        const qt = getContentType(innerQuote);
-        if (qt === 'imageMessage' || innerQuote?.imageMessage) {
-          mediaType = 'image';
-          mimetype = mimetype || innerQuote.imageMessage?.mimetype || 'image/jpeg';
-          caption = caption || innerQuote.imageMessage?.caption?.trim() || '';
-        } else if (qt === 'videoMessage' || innerQuote?.videoMessage) {
-          mediaType = 'video';
-          mimetype = mimetype || innerQuote.videoMessage?.mimetype || 'video/mp4';
-          caption = caption || innerQuote.videoMessage?.caption?.trim() || '';
-        } else if (qt === 'audioMessage' || innerQuote?.audioMessage) {
-          mediaType = 'audio';
-          mimetype = mimetype || innerQuote.audioMessage?.mimetype || 'audio/ogg; codecs=opus';
-          ptt = Boolean(innerQuote.audioMessage?.ptt);
-        }
-      }
-    }
+  let resolved = null;
+  try {
+    resolved = await resolveViewOnceById(
+      sock,
+      stanzaId,
+      quotedRaw,
+      {
+        remoteJid: contextInfo?.remoteJid || chatJid,
+        id: stanzaId || msg.key.id,
+        participant: contextInfo?.participant || undefined,
+      },
+      chatJid
+    );
+  } catch (err) {
+    console.error('[vv] Fallback View-Once download failed:', err?.message || err);
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `Could not unlock View-Once media: ${err?.message || 'Expired or unavailable'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+    return;
   }
 
-  // 2. Fallback: extract image/video/audio from messageCache rawMsg or quotedMessage (WhatsApp strips viewOnce flag in quotes)
-  if (!buffer || buffer.length === 0 || !mediaType) {
-    const cachedRaw = stanzaId ? messageCache.get(stanzaId)?.rawMsg : null;
-    const innerCached = cachedRaw?.message ? unwrapMessage(cachedRaw.message) : null;
-    const innerQuote = quotedRaw ? unwrapMessage(quotedRaw) : null;
-
-    const pickMediaNode = (obj) => {
-      if (!obj || typeof obj !== 'object') return null;
-      if (obj.imageMessage) {
-        return { mediaType: 'image', node: obj.imageMessage, msgKey: 'imageMessage' };
-      }
-      if (obj.videoMessage) {
-        return { mediaType: 'video', node: obj.videoMessage, msgKey: 'videoMessage' };
-      }
-      if (obj.audioMessage) {
-        return { mediaType: 'audio', node: obj.audioMessage, msgKey: 'audioMessage' };
-      }
-      return null;
-    };
-
-    const hasMediaLocator = (entry) =>
-      Boolean(entry?.node?.url || entry?.node?.directPath || entry?.node?.mediaKey);
-
-    const cachedMedia = pickMediaNode(innerCached);
-    const quotedMedia = pickMediaNode(innerQuote);
-    const picked =
-      (cachedMedia && hasMediaLocator(cachedMedia) ? cachedMedia : null) ||
-      (quotedMedia && hasMediaLocator(quotedMedia) ? quotedMedia : null) ||
-      cachedMedia ||
-      quotedMedia;
-
-    if (!picked || !picked.node) {
-      await sock.sendMessage(
-        chatJid,
-        { text: `Please reply to a View-Once photo, video, or audio with ${COMMAND_PREFIX}vv.` },
-        { quoted: msg }
-      );
-      return;
-    }
-
-    const mediaNode = picked.node;
-    const targetType = picked.mediaType;
-    const msgKey = picked.msgKey;
-
-    try {
-      try {
-        const stream = await downloadContentFromMessage(mediaNode, targetType);
-        buffer = await streamToBuffer(stream);
-      } catch (streamErr) {
-        console.warn(
-          '[vv] downloadContentFromMessage failed, retrying downloadMediaMessage reupload:',
-          streamErr?.message || streamErr
-        );
-        const reuploadObj = {
-          key: {
-            remoteJid: cachedRaw?.key?.remoteJid || contextInfo?.remoteJid || chatJid,
-            id: stanzaId || msg.key.id,
-            participant: cachedRaw?.key?.participant || contextInfo?.participant || undefined,
-          },
-          message: {
-            [msgKey]: mediaNode,
-          },
-        };
-        buffer = await downloadMediaMessage(
-          reuploadObj,
-          'buffer',
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage }
-        );
-      }
-      if (!buffer || buffer.length === 0) throw new Error('Downloaded media buffer is empty.');
-      mediaType = targetType;
-      mimetype =
-        mediaNode.mimetype ||
-        (mediaType === 'image'
-          ? 'image/jpeg'
-          : mediaType === 'video'
-            ? 'video/mp4'
-            : 'audio/ogg; codecs=opus');
-      ptt = Boolean(mediaNode.ptt);
-      caption = mediaNode.caption?.trim() || '';
-      if (stanzaId) {
-        await saveViewOnceEntry(
-          stanzaId,
-          {
-            mimetype,
-            mediaType,
-            ptt,
-            caption,
-            sender: 'Unknown',
-            senderName: 'Unknown Contact',
-            senderNumber: 'Unknown',
-            chatJid,
-          },
-          buffer
-        );
-      }
-    } catch (err) {
-      console.error('[vv] Fallback View-Once download failed:', err?.message || err);
-      await sock
-        .sendMessage(
-          chatJid,
-          { text: `Could not unlock View-Once media: ${err?.message || 'Expired or unavailable'}` },
-          { quoted: msg }
-        )
-        .catch(() => {});
-      return;
-    }
+  if (!resolved) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: `Please reply to a View-Once photo, video, or audio with ${COMMAND_PREFIX}vv (if sent before restart, it may not be cached).`,
+      },
+      { quoted: msg }
+    );
+    return;
   }
 
   try {
     await sendMediaBufferUnlocked(
       sock,
       chatJid,
-      mediaType,
-      buffer,
-      mimetype,
-      ptt,
-      caption || 'Unlocked View-Once Media',
+      resolved.mediaType,
+      resolved.buffer,
+      resolved.mimetype,
+      resolved.ptt,
+      resolved.caption || 'Unlocked View-Once Media',
       msg
     );
   } catch (err) {
@@ -3294,6 +3367,61 @@ async function handleManualViewOnceCommand(sock, msg) {
         { quoted: msg }
       )
       .catch(() => {});
+  }
+}
+
+async function handleViewOnceReaction(sock, reactions) {
+  if (!Array.isArray(reactions)) return;
+  for (const item of reactions) {
+    try {
+      const targetKey = item?.key;
+      const reaction = item?.reaction;
+      if (!targetKey?.id || !targetKey?.remoteJid) continue;
+      if (reaction?.text !== '🫣') continue;
+
+      // Owner-only shortcut
+      const authorKey = reaction?.key;
+      if (!authorKey || !isOwnerMessage(sock, { key: authorKey })) continue;
+
+      const chatJid = targetKey.remoteJid;
+      const targetJid =
+        process.env.VO_REACT_TO_LOG === 'true' ? getLogJid(sock) || chatJid : chatJid;
+
+      let resolved = null;
+      try {
+        resolved = await resolveViewOnceById(sock, targetKey.id, null, targetKey, chatJid);
+      } catch (err) {
+        console.error('[vo-react] Unlock failed:', err?.message || err);
+        await sock
+          .sendMessage(targetJid, {
+            text: `Could not unlock View-Once media: ${err?.message || 'Expired or unavailable'}`,
+          })
+          .catch(() => {});
+        continue;
+      }
+
+      if (!resolved) {
+        await sock
+          .sendMessage(targetJid, {
+            text: 'Could not unlock that message — it was not found in the cache (it may have been sent before a restart or is not media).',
+          })
+          .catch(() => {});
+        continue;
+      }
+
+      await sendMediaBufferUnlocked(
+        sock,
+        targetJid,
+        resolved.mediaType,
+        resolved.buffer,
+        resolved.mimetype,
+        resolved.ptt,
+        resolved.caption || 'Unlocked View-Once Media'
+      );
+      console.log(`[vo-react] Unlocked ${resolved.mediaType} (${targetKey.id}) via 🫣 reaction.`);
+    } catch (err) {
+      console.error('[vo-react] Error:', err?.message || err);
+    }
   }
 }
 
@@ -5714,9 +5842,10 @@ async function handleMenuCommand(sock, msg) {
     ``,
     `3. 👁️ *PRIVACY & ANTI-SPY*`,
     `   • ${p}vv (reply View-Once)`,
-    `   • Auto View-Once (${AUTO_VIEW_ONCE_ENABLED ? 'ON' : 'OFF'})`,
-    `   • Anti-Delete (ON)`,
-    `   • Anti-Edit (ON)`,
+    `   • 🫣 React Unlock (owner reacts to View-Once)`,
+    `   • Auto View-Once → LOG_NUMBER (${AUTO_VIEW_ONCE_ENABLED ? 'ON' : 'OFF'})`,
+    `   • Anti-Delete → LOG_NUMBER (ON)`,
+    `   • Anti-Edit → LOG_NUMBER (ON)`,
     `   • ${p}save (reply Status)`,
     `   • ${p}sts (friends status viewer)`,
     ``,
@@ -5741,7 +5870,7 @@ async function handleMenuCommand(sock, msg) {
     `   • ${p}alive`,
     `   • ${p}sys / ${p}status`,
     `   • ${p}ping`,
-    `   • ${p}menu`,
+    `   • ${p}menu / ${p}sm`,
     `   • ${p}update (owner)`,
     `   • ${p}session (owner)`,
   ].join('\n');
@@ -5978,6 +6107,11 @@ async function startBot() {
         console.error('[messages.update] error:', err?.message || err);
       }
     }
+  });
+
+  // Listen on messages.reaction for owner 🫣 View-Once unlock shortcut
+  sock.ev.on('messages.reaction', async (reactions) => {
+    await handleViewOnceReaction(sock, reactions);
   });
 
   // Main listener: view-once capture, anti-edit, statuses, revocations, cache, anti-link & commands
