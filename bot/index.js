@@ -95,9 +95,9 @@ const MAX_MEDIAFIRE_BYTES = 100 * 1024 * 1024; // 100 MB safety cap for .mediafi
 const MAX_DLA_BYTES = 80 * 1024 * 1024; // 80 MB safety cap for universal downloader
 const MAX_MEDIA_TOOL_BYTES = 25 * 1024 * 1024; // 25 MB safety cap for .rotate / .cut / .trim
 const MAX_REVERSE_BYTES = 15 * 1024 * 1024; // 15 MB safety cap for .reverse (buffers frames in RAM)
-const MAX_VIEW_ONCE_CACHE = 100; // Max 100 decrypted view-once items in bounded /tmp/vo_cache + memory
-const MAX_VO_MEMORY_BUFFER_BYTES = 2 * 1024 * 1024; // Keep buffers <= 2 MB in RAM; larger stay on /tmp/vo_cache disk
-const VO_CACHE_DIR = path.join(os.tmpdir(), 'vo_cache');
+const MAX_VIEW_ONCE_CACHE = 100; // Max 100 decrypted view-once items in bounded /tmp/bunny_vo + memory
+const MAX_VO_MEMORY_BUFFER_BYTES = 2 * 1024 * 1024; // Keep buffers <= 2 MB in RAM; larger stay on /tmp/bunny_vo disk
+const VO_CACHE_DIR = path.join(os.tmpdir(), 'bunny_vo');
 const MAX_LID_MAP = 1000;
 const MAX_EDIT_DEDUP = 500;
 const FRIEND_STATUS_TTL_MS = 24 * 60 * 60 * 1000; // 24-hour friend status cache TTL
@@ -263,7 +263,7 @@ async function cleanupTmpMedia() {
   const removed = await cleanupDirectory('/tmp', cutoffMs, true);
   const voRemoved = await pruneVoCacheDir(Date.now() - 24 * 60 * 60 * 1000);
   if (removed > 0 || voRemoved > 0) {
-    console.log(`[cleanup] Removed ${removed} stale /tmp media file(s) and ${voRemoved} old vo_cache file(s).`);
+    console.log(`[cleanup] Removed ${removed} stale /tmp media file(s) and ${voRemoved} old bunny_vo file(s).`);
   }
 }
 
@@ -1382,44 +1382,51 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
 
   const igSources = [
     {
-      name: 'btch',
-      url: `https://btch-downloader-api-green.vercel.app/api/download/instagram?url=${encodeURIComponent(cleanUrl)}`,
-      pick: (data) => data?.normalized?.media ?? data?.result ?? data,
-    },
-    {
       name: 'siputzx',
       url: `https://api.siputzx.my.id/api/d/igdl?url=${encodeURIComponent(cleanUrl)}`,
       pick: (data) => data?.data ?? data,
+      timeoutMs: 15_000,
     },
     {
       name: 'eliteprotech',
       url: `https://api.eliteprotech.site/download/instagram?url=${encodeURIComponent(cleanUrl)}`,
       pick: (data) => data?.result ?? data?.url ?? data?.data ?? data,
+      timeoutMs: 15_000,
     },
     {
       name: 'nexoracle',
       url: `https://api.nexoracle.com/downloader/insta?apikey=free&url=${encodeURIComponent(cleanUrl)}`,
       pick: (data) => data?.result ?? data,
+      timeoutMs: 15_000,
     },
     {
       name: 'ryzendesu',
       url: `https://api.ryzendesu.vip/api/downloader/igdl?url=${encodeURIComponent(cleanUrl)}`,
       pick: (data) => data?.data ?? data,
+      timeoutMs: 15_000,
     },
     {
       name: 'akuari',
       url: `https://api.akuari.my.id/downloader/igdl?link=${encodeURIComponent(cleanUrl)}`,
       pick: (data) => data?.respon ?? data,
+      timeoutMs: 15_000,
+    },
+    // Timeout-guarded fallback endpoint (btch-downloader-api-green.vercel.app)
+    {
+      name: 'btch-fallback',
+      url: `https://btch-downloader-api-green.vercel.app/api/download/instagram?url=${encodeURIComponent(cleanUrl)}`,
+      pick: (data) => data?.normalized?.media ?? data?.result ?? data,
+      timeoutMs: 12_000,
     },
   ];
 
-  // Steps 1–6: Sequential API fallback chain (15s timeout each)
+  // Steps 1–6: Sequential API fallback chain (each timeout-guarded)
   for (let i = 0; i < igSources.length; i += 1) {
     const source = igSources[i];
     try {
       const res = await fetch(source.url, {
         headers: { Accept: 'application/json', 'User-Agent': IG_BROWSER_UA },
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(source.timeoutMs || 15_000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
@@ -3040,6 +3047,9 @@ function cacheViewOnceRawRef(msgId, meta, rawMsg) {
   };
   if (viewOnceCache.has(msgId)) viewOnceCache.delete(msgId);
   viewOnceCache.set(msgId, merged);
+  console.log(
+    `[VO] cache-raw key=${msgId} type=${merged.mediaType} chat=${merged.chatJid} hasBuf=${Boolean(merged.buffer?.length)} memSize=${viewOnceCache.size}`
+  );
 
   while (viewOnceCache.size > MAX_VIEW_ONCE_CACHE) {
     const oldestKey = viewOnceCache.keys().next().value;
@@ -3090,7 +3100,10 @@ async function saveViewOnceEntry(msgId, entry, buffer) {
     metaPath,
   });
 
-  // Evict oldest entries beyond MAX_VIEW_ONCE_CACHE (100) from both memory and /tmp/vo_cache
+  // Evict oldest entries beyond MAX_VIEW_ONCE_CACHE (100) from both memory and /tmp/bunny_vo
+  console.log(
+    `[VO] cache-save key=${msgId} type=${metadata.mediaType} bytes=${buffer?.length || 0} memBuf=${Boolean(memBuffer)} disk=${binPath} memSize=${viewOnceCache.size}`
+  );
   while (viewOnceCache.size > MAX_VIEW_ONCE_CACHE) {
     const oldestKey = viewOnceCache.keys().next().value;
     const oldestEntry = viewOnceCache.get(oldestKey);
@@ -3211,11 +3224,20 @@ async function handleViewOnceMessage(sock, msg) {
   if (!buffer || buffer.length === 0) return;
 
   // Auto View-Once forward to LOG_JID (default true; deduplicated per message ID)
-  if (!AUTO_VIEW_ONCE_ENABLED) return;
+  if (!AUTO_VIEW_ONCE_ENABLED) {
+    console.log(`[VO] auto-send skipped key=${msgId} reason=AUTO_VIEW_ONCE_disabled`);
+    return;
+  }
   const logJid = getLogJid(sock);
-  if (!logJid) return;
+  if (!logJid) {
+    console.log(`[VO] auto-send skipped key=${msgId} reason=no_logJid`);
+    return;
+  }
 
-  if (savedViewOnceIds.has(msgId)) return;
+  if (savedViewOnceIds.has(msgId)) {
+    console.log(`[VO] auto-send skipped key=${msgId} reason=duplicate`);
+    return;
+  }
   savedViewOnceIds.add(msgId);
   if (savedViewOnceIds.size > 500) {
     savedViewOnceIds.delete(savedViewOnceIds.values().next().value);
@@ -3240,9 +3262,11 @@ async function handleViewOnceMessage(sock, msg) {
       captionLines.join('\n')
     );
     if (!ok) savedViewOnceIds.delete(msgId);
+    console.log(`[VO] auto-send result key=${msgId} to=${logJid} type=${mediaType} ok=${ok}`);
     if (ok) console.log(`[view-once] Auto-saved ${mediaType} from ${sender}`);
   } catch (err) {
     savedViewOnceIds.delete(msgId);
+    console.error(`[VO] auto-send error key=${msgId} to=${logJid}:`, err?.message || err);
     console.error(`[view-once] Auto-forward failed from ${senderNumber}:`, err?.message || err);
   }
 }
@@ -3254,10 +3278,11 @@ async function resolveViewOnceById(sock, targetId, quotedRaw = null, fallbackKey
   let caption = '';
   let buffer = null;
 
-  // 1. Check in-memory viewOnceCache first, then /tmp/vo_<id>.bin + .json sidecar
+  // 1. Check in-memory viewOnceCache first, then /tmp/bunny_vo/<id>.bin + .json sidecar
   if (targetId) {
     const cached = viewOnceCache.get(targetId);
     if (cached?.buffer && cached.buffer.length > 0) {
+      console.log(`[VO] lookup key=${targetId} hit=memory bytes=${cached.buffer.length} type=${cached.mediaType}`);
       return {
         buffer: cached.buffer,
         mediaType: cached.mediaType,
@@ -3300,8 +3325,12 @@ async function resolveViewOnceById(sock, targetId, quotedRaw = null, fallbackKey
       }
     }
     if (buffer && buffer.length > 0 && mediaType) {
+      console.log(`[VO] lookup key=${targetId} hit=disk path=${binPath} bytes=${buffer.length} type=${mediaType}`);
       return { buffer, mediaType, mimetype, ptt, caption };
     }
+    console.log(
+      `[VO] lookup key=${targetId} hit=none memHas=${Boolean(cached)} diskHas=${Boolean(buffer?.length)} path=${binPath}`
+    );
   }
 
   // 2. Fallback: extract image/video/audio from viewOnceCache rawMsg, messageCache rawMsg, or quotedMessage
@@ -3472,7 +3501,11 @@ async function handleViewOnceReaction(sock, reactions) {
 
       // Owner-only shortcut
       const authorKey = reaction?.key;
-      if (!authorKey || !isOwnerMessage(sock, { key: authorKey })) continue;
+      const isOwner = Boolean(authorKey && isOwnerMessage(sock, { key: authorKey }));
+      console.log(
+        `[VO] react 🫣 key=${targetKey.id} chat=${targetKey.remoteJid} fromMe=${Boolean(authorKey?.fromMe)} isOwner=${isOwner} memHas=${viewOnceCache.has(targetKey.id)}`
+      );
+      if (!isOwner) continue;
 
       const chatJid = targetKey.remoteJid;
       const targetJid =
@@ -3482,6 +3515,7 @@ async function handleViewOnceReaction(sock, reactions) {
       try {
         resolved = await resolveViewOnceById(sock, targetKey.id, null, targetKey, chatJid);
       } catch (err) {
+        console.error(`[VO] react lookup/unlock failed key=${targetKey.id}:`, err?.message || err);
         console.error('[vo-react] Unlock failed:', err?.message || err);
         await sock
           .sendMessage(targetJid, {
@@ -6219,6 +6253,10 @@ async function startBot() {
         // 0. VIEW-ONCE CAPTURE & AUTO-SAVE AT THE VERY TOP (BEFORE any fromMe, status@broadcast, or command filter)
         const vo = extractViewOnceNode(msg.message);
         if (vo && vo.node) {
+          const topKeys = Object.keys(msg.message || {}).join(',');
+          console.log(
+            `[VO] upsert detected type=${type} key=${msg.key.id} chat=${remoteJid} fromMe=${Boolean(msg.key.fromMe)} media=${vo.mediaType} wrappers=${topKeys}`
+          );
           await handleViewOnceMessage(sock, msg);
         }
 
