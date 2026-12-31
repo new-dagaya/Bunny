@@ -95,7 +95,9 @@ const MAX_MEDIAFIRE_BYTES = 100 * 1024 * 1024; // 100 MB safety cap for .mediafi
 const MAX_DLA_BYTES = 80 * 1024 * 1024; // 80 MB safety cap for universal downloader
 const MAX_MEDIA_TOOL_BYTES = 25 * 1024 * 1024; // 25 MB safety cap for .rotate / .cut / .trim
 const MAX_REVERSE_BYTES = 15 * 1024 * 1024; // 15 MB safety cap for .reverse (buffers frames in RAM)
-const MAX_VIEW_ONCE_CACHE = 100; // Max 100 decrypted view-once items on disk + memory
+const MAX_VIEW_ONCE_CACHE = 100; // Max 100 decrypted view-once items in bounded /tmp/vo_cache + memory
+const MAX_VO_MEMORY_BUFFER_BYTES = 2 * 1024 * 1024; // Keep buffers <= 2 MB in RAM; larger stay on /tmp/vo_cache disk
+const VO_CACHE_DIR = path.join(os.tmpdir(), 'vo_cache');
 const MAX_LID_MAP = 1000;
 const MAX_EDIT_DEDUP = 500;
 const FRIEND_STATUS_TTL_MS = 24 * 60 * 60 * 1000; // 24-hour friend status cache TTL
@@ -259,8 +261,9 @@ async function cleanupDirectory(dirPath, cutoffMs, isRoot = false) {
 async function cleanupTmpMedia() {
   const cutoffMs = Date.now() - TEMP_MAX_AGE_MS;
   const removed = await cleanupDirectory('/tmp', cutoffMs, true);
-  if (removed > 0) {
-    console.log(`[cleanup] Removed ${removed} stale temporary media file(s) from /tmp.`);
+  const voRemoved = await pruneVoCacheDir(Date.now() - 24 * 60 * 60 * 1000);
+  if (removed > 0 || voRemoved > 0) {
+    console.log(`[cleanup] Removed ${removed} stale /tmp media file(s) and ${voRemoved} old vo_cache file(s).`);
   }
 }
 
@@ -524,12 +527,20 @@ function resolveSenderJid(msg) {
 
 function isOwnerMessage(sock, msg) {
   if (msg.key?.fromMe) return true;
-  const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+  const ownerJid = sock.user?.id ? normalizeWhatsAppJid(sock.user.id) : '';
   const ownerLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
   const senderRaw = resolveSenderJid(msg);
-  const senderJid = senderRaw ? jidNormalizedUser(senderRaw) : '';
-  if (!senderJid) return false;
-  return Boolean((ownerJid && senderJid === ownerJid) || (ownerLid && senderJid === ownerLid));
+  const senderJid = senderRaw ? normalizeWhatsAppJid(senderRaw) : '';
+  const senderLid = msg.key?.participant?.includes('@lid')
+    ? jidNormalizedUser(msg.key.participant)
+    : msg.key?.remoteJid?.includes('@lid')
+      ? jidNormalizedUser(msg.key.remoteJid)
+      : '';
+  if (!senderJid && !senderLid) return false;
+  return Boolean(
+    (ownerJid && senderJid === ownerJid) ||
+      (ownerLid && (senderJid === ownerLid || senderLid === ownerLid))
+  );
 }
 
 async function isGroupAdminOrOwner(sock, msg, metadata = null) {
@@ -2854,8 +2865,58 @@ function sanitizeVoId(msgId) {
 function getViewOnceDiskPaths(msgId) {
   const safeId = sanitizeVoId(msgId);
   if (!safeId) return { binPath: '', metaPath: '' };
-  const base = path.join(os.tmpdir(), `vo_${safeId}`);
+  const base = path.join(VO_CACHE_DIR, safeId);
   return { binPath: `${base}.bin`, metaPath: `${base}.json` };
+}
+
+async function pruneVoCacheDir(olderThanMs = 0) {
+  let deleted = 0;
+  let entries;
+  try {
+    entries = await fs.readdir(VO_CACHE_DIR, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+
+  const pairs = new Map(); // safeId -> { binPath, metaPath, mtimeMs }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const ext = path.extname(entry.name).toLowerCase();
+    if (ext !== '.bin' && ext !== '.json') continue;
+    const safeId = path.basename(entry.name, ext);
+    const fullPath = path.join(VO_CACHE_DIR, entry.name);
+    let mtimeMs = 0;
+    try {
+      const stat = await fs.stat(fullPath);
+      mtimeMs = stat.mtimeMs;
+    } catch {
+      continue;
+    }
+    const rec = pairs.get(safeId) || { binPath: '', metaPath: '', mtimeMs: 0 };
+    if (ext === '.bin') rec.binPath = fullPath;
+    if (ext === '.json') rec.metaPath = fullPath;
+    rec.mtimeMs = Math.max(rec.mtimeMs, mtimeMs);
+    pairs.set(safeId, rec);
+  }
+
+  const sorted = Array.from(pairs.entries()).sort((a, b) => a[1].mtimeMs - b[1].mtimeMs);
+  let remainingPairs = sorted.length;
+  for (let i = 0; i < sorted.length; i += 1) {
+    const [, rec] = sorted[i];
+    const overLimit = remainingPairs > MAX_VIEW_ONCE_CACHE;
+    const tooOld = olderThanMs > 0 && rec.mtimeMs < olderThanMs;
+    if (!overLimit && !tooOld) continue;
+    if (rec.binPath) {
+      await fs.unlink(rec.binPath).catch(() => {});
+      deleted += 1;
+    }
+    if (rec.metaPath) {
+      await fs.unlink(rec.metaPath).catch(() => {});
+      deleted += 1;
+    }
+    remainingPairs -= 1;
+  }
+  return deleted;
 }
 
 function extractViewOnceNode(rawMsg, wasViewOnceWrapped = false, depth = 0) {
@@ -2904,37 +2965,57 @@ async function sendMediaBufferUnlocked(
 ) {
   if (!buffer || buffer.length === 0) return false;
   const opts = quotedMsg ? { quoted: quotedMsg } : undefined;
-  if (mediaType === 'image') {
-    await sock.sendMessage(
-      targetJid,
-      {
-        image: buffer,
-        caption: captionText || undefined,
-        mimetype: mimetype || 'image/jpeg',
-        viewOnce: false,
-      },
-      opts
-    );
-  } else if (mediaType === 'video') {
-    await sock.sendMessage(
-      targetJid,
-      {
-        video: buffer,
-        caption: captionText || undefined,
-        mimetype: mimetype || 'video/mp4',
-        viewOnce: false,
-      },
-      opts
-    );
-  } else {
-    if (captionText) await sock.sendMessage(targetJid, { text: captionText }, opts);
-    await sock.sendMessage(targetJid, {
-      audio: buffer,
-      mimetype: mimetype || 'audio/ogg; codecs=opus',
-      ptt: Boolean(ptt),
-    });
+  let tempPath = null;
+
+  try {
+    // Write large media (>2 MB) to a transient temp file so Baileys streams it, then clean up immediately
+    let payloadMedia = buffer;
+    if (buffer.length > MAX_VO_MEMORY_BUFFER_BYTES) {
+      const ext = mediaType === 'image' ? 'jpg' : mediaType === 'video' ? 'mp4' : 'ogg';
+      tempPath = path.join(
+        os.tmpdir(),
+        `bunny-vosend-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.${ext}`
+      );
+      await fs.writeFile(tempPath, buffer);
+      payloadMedia = { url: tempPath };
+    }
+
+    if (mediaType === 'image') {
+      await sock.sendMessage(
+        targetJid,
+        {
+          image: payloadMedia,
+          caption: captionText || undefined,
+          mimetype: mimetype || 'image/jpeg',
+          viewOnce: false,
+        },
+        opts
+      );
+    } else if (mediaType === 'video') {
+      await sock.sendMessage(
+        targetJid,
+        {
+          video: payloadMedia,
+          caption: captionText || undefined,
+          mimetype: mimetype || 'video/mp4',
+          viewOnce: false,
+        },
+        opts
+      );
+    } else {
+      if (captionText) await sock.sendMessage(targetJid, { text: captionText }, opts);
+      await sock.sendMessage(targetJid, {
+        audio: payloadMedia,
+        mimetype: mimetype || 'audio/ogg; codecs=opus',
+        ptt: Boolean(ptt),
+      });
+    }
+    return true;
+  } finally {
+    if (tempPath) {
+      await fs.unlink(tempPath).catch(() => {});
+    }
   }
-  return true;
 }
 
 function cacheViewOnceRawRef(msgId, meta, rawMsg) {
@@ -2951,7 +3032,8 @@ function cacheViewOnceRawRef(msgId, meta, rawMsg) {
     sender: meta.sender || existing?.sender || 'Unknown',
     senderName: meta.senderName || existing?.senderName || 'Unknown Contact',
     senderNumber: meta.senderNumber || existing?.senderNumber || 'Unknown',
-    chatJid: meta.chatJid || existing?.chatJid || '',
+    senderJid: normalizeWhatsAppJid(meta.senderJid || existing?.senderJid || ''),
+    chatJid: normalizeWhatsAppJid(meta.chatJid || existing?.chatJid || ''),
     timestamp: existing?.timestamp || Date.now(),
     binPath: existing?.binPath || binPath,
     metaPath: existing?.metaPath || metaPath,
@@ -2971,6 +3053,8 @@ function cacheViewOnceRawRef(msgId, meta, rawMsg) {
 async function saveViewOnceEntry(msgId, entry, buffer) {
   const existing = viewOnceCache.get(msgId);
   const { binPath, metaPath } = getViewOnceDiskPaths(msgId);
+  await fs.mkdir(VO_CACHE_DIR, { recursive: true }).catch(() => {});
+
   const metadata = {
     mimetype: entry.mimetype || existing?.mimetype || '',
     mediaType: entry.mediaType || existing?.mediaType || null,
@@ -2979,7 +3063,8 @@ async function saveViewOnceEntry(msgId, entry, buffer) {
     sender: entry.sender || existing?.sender || entry.senderNumber || 'Unknown',
     senderName: entry.senderName || existing?.senderName || 'Unknown Contact',
     senderNumber: entry.senderNumber || existing?.senderNumber || 'Unknown',
-    chatJid: entry.chatJid || existing?.chatJid || '',
+    senderJid: normalizeWhatsAppJid(entry.senderJid || existing?.senderJid || ''),
+    chatJid: normalizeWhatsAppJid(entry.chatJid || existing?.chatJid || ''),
     timestamp: Date.now(),
   };
 
@@ -2994,16 +3079,18 @@ async function saveViewOnceEntry(msgId, entry, buffer) {
     });
   }
 
+  // Keep only small buffers (<= 2 MB) in RAM; larger media are read from bounded /tmp/vo_cache on demand
+  const memBuffer = buffer && buffer.length <= MAX_VO_MEMORY_BUFFER_BYTES ? buffer : null;
   if (viewOnceCache.has(msgId)) viewOnceCache.delete(msgId);
   viewOnceCache.set(msgId, {
-    buffer,
+    buffer: memBuffer,
     rawMsg: entry.rawMsg || existing?.rawMsg || null,
     ...metadata,
     binPath,
     metaPath,
   });
 
-  // Evict oldest entries beyond MAX_VIEW_ONCE_CACHE (100) and remove old /tmp/vo_* files
+  // Evict oldest entries beyond MAX_VIEW_ONCE_CACHE (100) from both memory and /tmp/vo_cache
   while (viewOnceCache.size > MAX_VIEW_ONCE_CACHE) {
     const oldestKey = viewOnceCache.keys().next().value;
     const oldestEntry = viewOnceCache.get(oldestKey);
@@ -3011,6 +3098,7 @@ async function saveViewOnceEntry(msgId, entry, buffer) {
     if (oldestEntry?.binPath) fs.unlink(oldestEntry.binPath).catch(() => {});
     if (oldestEntry?.metaPath) fs.unlink(oldestEntry.metaPath).catch(() => {});
   }
+  await pruneVoCacheDir().catch(() => {});
 }
 
 async function handleViewOnceMessage(sock, msg) {
@@ -3024,7 +3112,8 @@ async function handleViewOnceMessage(sock, msg) {
   const mediaNode = vo.node;
 
   const senderName = msg.pushName?.trim() || 'Unknown Contact';
-  const senderNumber = resolveSenderNumber(resolveSenderJid(msg), msg.key);
+  const senderJid = normalizeWhatsAppJid(resolveSenderJid(msg));
+  const senderNumber = resolveSenderNumber(senderJid, msg.key);
   const sender = `${senderName} (${senderNumber})`;
   const mimetype =
     mediaNode.mimetype ||
@@ -3047,7 +3136,8 @@ async function handleViewOnceMessage(sock, msg) {
       sender,
       senderName,
       senderNumber,
-      chatJid: remoteJid,
+      senderJid,
+      chatJid: normalizeWhatsAppJid(remoteJid),
     },
     msg
   );
@@ -3106,7 +3196,8 @@ async function handleViewOnceMessage(sock, msg) {
             sender,
             senderName,
             senderNumber,
-            chatJid: remoteJid,
+            senderJid,
+            chatJid: normalizeWhatsAppJid(remoteJid),
           },
           buffer
         );
