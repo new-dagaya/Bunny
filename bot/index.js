@@ -3056,10 +3056,38 @@ async function handleManualViewOnceCommand(sock, msg) {
     }
   }
 
-  // 2. Fallback: extract quoted View-Once node and download via downloadContentFromMessage + streamToBuffer
+  // 2. Fallback: extract image/video/audio from messageCache rawMsg or quotedMessage (WhatsApp strips viewOnce flag in quotes)
   if (!buffer || buffer.length === 0 || !mediaType) {
-    const vo = extractViewOnceNode(quotedRaw);
-    if (!vo || !vo.node) {
+    const cachedRaw = stanzaId ? messageCache.get(stanzaId)?.rawMsg : null;
+    const innerCached = cachedRaw?.message ? unwrapMessage(cachedRaw.message) : null;
+    const innerQuote = quotedRaw ? unwrapMessage(quotedRaw) : null;
+
+    const pickMediaNode = (obj) => {
+      if (!obj || typeof obj !== 'object') return null;
+      if (obj.imageMessage) {
+        return { mediaType: 'image', node: obj.imageMessage, msgKey: 'imageMessage' };
+      }
+      if (obj.videoMessage) {
+        return { mediaType: 'video', node: obj.videoMessage, msgKey: 'videoMessage' };
+      }
+      if (obj.audioMessage) {
+        return { mediaType: 'audio', node: obj.audioMessage, msgKey: 'audioMessage' };
+      }
+      return null;
+    };
+
+    const hasMediaLocator = (entry) =>
+      Boolean(entry?.node?.url || entry?.node?.directPath || entry?.node?.mediaKey);
+
+    const cachedMedia = pickMediaNode(innerCached);
+    const quotedMedia = pickMediaNode(innerQuote);
+    const picked =
+      (cachedMedia && hasMediaLocator(cachedMedia) ? cachedMedia : null) ||
+      (quotedMedia && hasMediaLocator(quotedMedia) ? quotedMedia : null) ||
+      cachedMedia ||
+      quotedMedia;
+
+    if (!picked || !picked.node) {
       await sock.sendMessage(
         chatJid,
         { text: `Please reply to a View-Once photo, video, or audio with ${COMMAND_PREFIX}vv.` },
@@ -3068,39 +3096,47 @@ async function handleManualViewOnceCommand(sock, msg) {
       return;
     }
 
+    const mediaNode = picked.node;
+    const targetType = picked.mediaType;
+    const msgKey = picked.msgKey;
+
     try {
       try {
-        const stream = await downloadContentFromMessage(vo.node, vo.mediaType);
+        const stream = await downloadContentFromMessage(mediaNode, targetType);
         buffer = await streamToBuffer(stream);
       } catch (streamErr) {
         console.warn(
-          '[vv] downloadContentFromMessage failed, retrying downloadMediaMessage:',
+          '[vv] downloadContentFromMessage failed, retrying downloadMediaMessage reupload:',
           streamErr?.message || streamErr
         );
-        const quoteKey = {
-          remoteJid: contextInfo?.remoteJid || chatJid,
-          id: stanzaId || msg.key.id,
-          participant: contextInfo?.participant || undefined,
+        const reuploadObj = {
+          key: {
+            remoteJid: cachedRaw?.key?.remoteJid || contextInfo?.remoteJid || chatJid,
+            id: stanzaId || msg.key.id,
+            participant: cachedRaw?.key?.participant || contextInfo?.participant || undefined,
+          },
+          message: {
+            [msgKey]: mediaNode,
+          },
         };
-        const quoteMsg = { [`${vo.mediaType}Message`]: vo.node };
         buffer = await downloadMediaMessage(
-          { key: quoteKey, message: quoteMsg },
+          reuploadObj,
           'buffer',
           {},
           { logger, reuploadRequest: sock.updateMediaMessage }
         );
       }
       if (!buffer || buffer.length === 0) throw new Error('Downloaded media buffer is empty.');
-      mediaType = vo.mediaType;
+      mediaType = targetType;
       mimetype =
-        vo.node.mimetype ||
+        mediaNode.mimetype ||
         (mediaType === 'image'
           ? 'image/jpeg'
           : mediaType === 'video'
             ? 'video/mp4'
             : 'audio/ogg; codecs=opus');
-      ptt = Boolean(vo.node.ptt);
-      caption = vo.node.caption?.trim() || '';
+      ptt = Boolean(mediaNode.ptt);
+      caption = mediaNode.caption?.trim() || '';
       if (stanzaId) {
         await saveViewOnceEntry(
           stanzaId,
@@ -4981,11 +5017,14 @@ async function startBot() {
         }
 
         if (update?.message) {
-          await handleViewOnceMessage(sock, {
-            key,
-            message: update.message,
-            pushName: update.pushName,
-          });
+          // Baileys v7 delayed View-Once payloads delivered inside update.message
+          if (extractViewOnceNode(update.message)) {
+            await handleViewOnceMessage(sock, {
+              key,
+              message: update.message,
+              pushName: update.pushName,
+            });
+          }
 
           // Anti-Edit on ALL updates (including Baileys v7 unwrapped edits & fromMe edits)
           const updProto =
@@ -5009,6 +5048,23 @@ async function startBot() {
                   update.message,
                   update.pushName
                 );
+              }
+            }
+
+            // Cache delayed media rawMsg (url, directPath, mediaKey) for .vv fallback without overwriting text originals
+            const updInner = unwrapMessage(update.message);
+            if (
+              updInner?.imageMessage ||
+              updInner?.videoMessage ||
+              updInner?.audioMessage
+            ) {
+              const prevCached = messageCache.get(key.id);
+              if (!prevCached || !prevCached.mediaType) {
+                cacheIncomingMessage({
+                  key,
+                  message: update.message,
+                  pushName: update.pushName,
+                });
               }
             }
           }
