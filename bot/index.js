@@ -2765,48 +2765,38 @@ function getViewOnceDiskPaths(msgId) {
   return { binPath: `${base}.bin`, metaPath: `${base}.json` };
 }
 
-function isViewOnceMsg(rawMsg, depth = 0) {
-  if (!rawMsg || typeof rawMsg !== 'object' || depth > 12) return false;
-  if (rawMsg.viewOnceMessage || rawMsg.viewOnceMessageV2 || rawMsg.viewOnceMessageV2Extension) {
-    return true;
-  }
+function extractViewOnceNode(rawMsg, wasViewOnceWrapped = false, depth = 0) {
+  if (!rawMsg || typeof rawMsg !== 'object' || depth > 12) return null;
+
   for (const wrapper of UNWRAP_VIEW_ONCE_CONTAINERS) {
     const inner = rawMsg[wrapper]?.message;
-    if (inner && typeof inner === 'object' && isViewOnceMsg(inner, depth + 1)) {
-      return true;
-    }
-  }
-  const inner = unwrapMessage(rawMsg);
-  if (!inner || typeof inner !== 'object') return false;
-  return Boolean(
-    inner.imageMessage?.viewOnce === true ||
-      inner.videoMessage?.viewOnce === true ||
-      inner.audioMessage?.viewOnce === true
-  );
-}
-
-function extractViewOnceMedia(msgContent, wasViewOnceWrapped = false, depth = 0) {
-  if (!msgContent || typeof msgContent !== 'object' || depth > 12) return null;
-
-  for (const wrapper of UNWRAP_VIEW_ONCE_CONTAINERS) {
-    const inner = msgContent[wrapper]?.message;
     if (inner && typeof inner === 'object') {
       const nextWrapped = wasViewOnceWrapped || VIEW_ONCE_ONLY_WRAPPERS.has(wrapper);
-      const found = extractViewOnceMedia(inner, nextWrapped, depth + 1);
+      const found = extractViewOnceNode(inner, nextWrapped, depth + 1);
       if (found) return found;
     }
   }
 
-  if (msgContent.imageMessage && (wasViewOnceWrapped || msgContent.imageMessage.viewOnce === true)) {
-    return { mediaType: 'image', mediaContent: msgContent.imageMessage };
+  if (rawMsg.imageMessage && (wasViewOnceWrapped || rawMsg.imageMessage.viewOnce === true)) {
+    return { mediaType: 'image', node: rawMsg.imageMessage };
   }
-  if (msgContent.videoMessage && (wasViewOnceWrapped || msgContent.videoMessage.viewOnce === true)) {
-    return { mediaType: 'video', mediaContent: msgContent.videoMessage };
+  if (rawMsg.videoMessage && (wasViewOnceWrapped || rawMsg.videoMessage.viewOnce === true)) {
+    return { mediaType: 'video', node: rawMsg.videoMessage };
   }
-  if (msgContent.audioMessage && (wasViewOnceWrapped || msgContent.audioMessage.viewOnce === true)) {
-    return { mediaType: 'audio', mediaContent: msgContent.audioMessage };
+  if (rawMsg.audioMessage && (wasViewOnceWrapped || rawMsg.audioMessage.viewOnce === true)) {
+    return { mediaType: 'audio', node: rawMsg.audioMessage };
   }
   return null;
+}
+
+function isViewOnceMsg(rawMsg) {
+  return Boolean(extractViewOnceNode(rawMsg));
+}
+
+function extractViewOnceMedia(msgContent) {
+  const vo = extractViewOnceNode(msgContent);
+  if (!vo) return null;
+  return { mediaType: vo.mediaType, mediaContent: vo.node };
 }
 
 async function sendMediaBufferUnlocked(
@@ -2899,28 +2889,13 @@ async function saveViewOnceEntry(msgId, entry, buffer) {
 
 async function handleViewOnceMessage(sock, msg) {
   if (!msg?.key?.id || !msg?.message) return;
-  const remoteJid = msg.key.remoteJid;
-  if (!remoteJid || remoteJid === 'status@broadcast') return;
-  if (!isViewOnceMsg(msg.message)) return;
+  const vo = extractViewOnceNode(msg.message);
+  if (!vo || !vo.node) return;
 
+  const remoteJid = msg.key.remoteJid || '';
   const msgId = msg.key.id;
-  const inner = unwrapMessage(msg.message);
-  if (!inner || typeof inner !== 'object') return;
-
-  const contentType = getContentType(inner);
-  let mediaType = null;
-  let mediaNode = null;
-  if (contentType === 'imageMessage' || inner.imageMessage) {
-    mediaType = 'image';
-    mediaNode = inner.imageMessage;
-  } else if (contentType === 'videoMessage' || inner.videoMessage) {
-    mediaType = 'video';
-    mediaNode = inner.videoMessage;
-  } else if (contentType === 'audioMessage' || inner.audioMessage) {
-    mediaType = 'audio';
-    mediaNode = inner.audioMessage;
-  }
-  if (!mediaType || !mediaNode) return;
+  const mediaType = vo.mediaType;
+  const mediaNode = vo.node;
 
   const senderName = msg.pushName?.trim() || 'Unknown Contact';
   const senderNumber = resolveSenderNumber(resolveSenderJid(msg), msg.key);
@@ -2944,21 +2919,19 @@ async function handleViewOnceMessage(sock, msg) {
     }
   }
 
-  // IMMEDIATELY download decrypted media via Baileys v7 downloadMediaMessage
-  // Preserve outer viewOnceMessage/viewOnceMessageV2 wrapper FIRST; fall back to unwrapped inner only if needed
+  // Download stream directly via downloadContentFromMessage + streamToBuffer (fallback to downloadMediaMessage)
   if (!buffer || buffer.length === 0) {
     try {
       try {
+        const stream = await downloadContentFromMessage(mediaNode, mediaType);
+        buffer = await streamToBuffer(stream);
+      } catch (streamErr) {
+        console.warn(
+          `[view-once] downloadContentFromMessage failed for ${msgId}, retrying downloadMediaMessage:`,
+          streamErr?.message || streamErr
+        );
         buffer = await downloadMediaMessage(
           msg,
-          'buffer',
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage }
-        );
-      } catch (outerErr) {
-        console.warn(`[view-once] Original msg download failed for ${msgId}, retrying unwrapped:`, outerErr?.message || outerErr);
-        buffer = await downloadMediaMessage(
-          { key: msg.key, message: inner },
           'buffer',
           {},
           { logger, reuploadRequest: sock.updateMediaMessage }
@@ -2981,7 +2954,7 @@ async function handleViewOnceMessage(sock, msg) {
         );
       }
     } catch (err) {
-      console.error(`[view-once] downloadMediaMessage failed for ${msgId}:`, err?.message || err);
+      console.error(`[view-once] Media download failed for ${msgId}:`, err?.message || err);
       return;
     }
   }
@@ -3083,30 +3056,10 @@ async function handleManualViewOnceCommand(sock, msg) {
     }
   }
 
-  // 2. Fallback: download directly from quoted view-once object via downloadMediaMessage
+  // 2. Fallback: extract quoted View-Once node and download via downloadContentFromMessage + streamToBuffer
   if (!buffer || buffer.length === 0 || !mediaType) {
-    const innerQuote = unwrapMessage(quotedRaw);
-    const detected = extractViewOnceMedia(quotedRaw);
-    if (!detected && !isViewOnceMsg(quotedRaw)) {
-      await sock.sendMessage(
-        chatJid,
-        { text: `Please reply to a View-Once photo, video, or audio with ${COMMAND_PREFIX}vv.` },
-        { quoted: msg }
-      );
-      return;
-    }
-
-    const fallbackType =
-      detected?.mediaType ||
-      (innerQuote?.imageMessage
-        ? 'image'
-        : innerQuote?.videoMessage
-          ? 'video'
-          : innerQuote?.audioMessage
-            ? 'audio'
-            : null);
-    const fallbackNode = detected?.mediaContent || (fallbackType ? innerQuote?.[`${fallbackType}Message`] : null);
-    if (!fallbackType || !fallbackNode) {
+    const vo = extractViewOnceNode(quotedRaw);
+    if (!vo || !vo.node) {
       await sock.sendMessage(
         chatJid,
         { text: `Please reply to a View-Once photo, video, or audio with ${COMMAND_PREFIX}vv.` },
@@ -3116,40 +3069,38 @@ async function handleManualViewOnceCommand(sock, msg) {
     }
 
     try {
-      const quoteKey = {
-        remoteJid: contextInfo?.remoteJid || chatJid,
-        id: stanzaId || msg.key.id,
-        participant: contextInfo?.participant || undefined,
-      };
-      const quoteInner = innerQuote || { [`${fallbackType}Message`]: fallbackNode };
-      // First attempt: wrap innerQuote inside viewOnceMessageV2; second attempt: unwrapped innerQuote
       try {
-        buffer = await downloadMediaMessage(
-          { key: quoteKey, message: { viewOnceMessageV2: { message: quoteInner } } },
-          'buffer',
-          {},
-          { logger, reuploadRequest: sock.updateMediaMessage }
+        const stream = await downloadContentFromMessage(vo.node, vo.mediaType);
+        buffer = await streamToBuffer(stream);
+      } catch (streamErr) {
+        console.warn(
+          '[vv] downloadContentFromMessage failed, retrying downloadMediaMessage:',
+          streamErr?.message || streamErr
         );
-      } catch (wrappedErr) {
-        console.warn('[vv] Wrapped viewOnceMessageV2 fallback failed, trying unwrapped:', wrappedErr?.message || wrappedErr);
+        const quoteKey = {
+          remoteJid: contextInfo?.remoteJid || chatJid,
+          id: stanzaId || msg.key.id,
+          participant: contextInfo?.participant || undefined,
+        };
+        const quoteMsg = { [`${vo.mediaType}Message`]: vo.node };
         buffer = await downloadMediaMessage(
-          { key: quoteKey, message: quoteInner },
+          { key: quoteKey, message: quoteMsg },
           'buffer',
           {},
           { logger, reuploadRequest: sock.updateMediaMessage }
         );
       }
       if (!buffer || buffer.length === 0) throw new Error('Downloaded media buffer is empty.');
-      mediaType = fallbackType;
+      mediaType = vo.mediaType;
       mimetype =
-        fallbackNode.mimetype ||
+        vo.node.mimetype ||
         (mediaType === 'image'
           ? 'image/jpeg'
           : mediaType === 'video'
             ? 'video/mp4'
             : 'audio/ogg; codecs=opus');
-      ptt = Boolean(fallbackNode.ptt);
-      caption = fallbackNode.caption?.trim() || '';
+      ptt = Boolean(vo.node.ptt);
+      caption = vo.node.caption?.trim() || '';
       if (stanzaId) {
         await saveViewOnceEntry(
           stanzaId,
@@ -3167,7 +3118,7 @@ async function handleManualViewOnceCommand(sock, msg) {
         );
       }
     } catch (err) {
-      console.error('[vv] Fallback downloadMediaMessage failed:', err?.message || err);
+      console.error('[vv] Fallback View-Once download failed:', err?.message || err);
       await sock
         .sendMessage(
           chatJid,
@@ -5085,8 +5036,9 @@ async function startBot() {
         recordLidMapping(msg.key);
         const remoteJid = msg.key.remoteJid;
 
-        // 0. VIEW-ONCE CAPTURE & AUTO-SAVE AT THE VERY TOP (BEFORE any fromMe, isGroup, or command filter)
-        if (remoteJid !== 'status@broadcast' && isViewOnceMsg(msg.message)) {
+        // 0. VIEW-ONCE CAPTURE & AUTO-SAVE AT THE VERY TOP (BEFORE any fromMe, status@broadcast, or command filter)
+        const vo = extractViewOnceNode(msg.message);
+        if (vo && vo.node) {
           await handleViewOnceMessage(sock, msg);
         }
 
