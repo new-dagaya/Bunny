@@ -95,6 +95,11 @@ const MAX_DLA_BYTES = 80 * 1024 * 1024; // 80 MB safety cap for universal downlo
 const MAX_VIEW_ONCE_CACHE = 100; // Max 100 decrypted view-once items on disk + memory
 const MAX_LID_MAP = 1000;
 const MAX_EDIT_DEDUP = 500;
+const FRIEND_STATUS_TTL_MS = 24 * 60 * 60 * 1000; // 24-hour friend status cache TTL
+const MAX_STS_POLL_CACHE = 100;
+const MAX_STS_ITEM_ACTION_CACHE = 300;
+const STS_OPT_LIKE = '💚 Like Status';
+const STS_OPT_DELETE = '🗑️ Delete';
 const AUTO_VIEW_ONCE_ENABLED = process.env.AUTO_VIEW_ONCE !== 'false';
 const READMORE_STRING = String.fromCharCode(8206).repeat(4001);
 
@@ -107,6 +112,9 @@ const groupNameCache = new Map();
 const savedViewOnceIds = new Set();
 const pollSelectionStore = new Map(); // pollMsgId -> { kind, chatJid, quotedMsg, pollMessage, options, createdAt, processed }
 const statusPollStore = new Map(); // pollMsgId -> { statusKey, forwardedMsgKey, pollMsgKey, pollMessage, logJid, mediaBuffer, mimetype, caption, mediaType, completedActions, createdAt }
+const friendStatusStore = new Map(); // senderJid -> { senderJid, senderName, senderNumber, items: [{ key, rawMsg, timestamp }] }
+const stsPollStore = new Map(); // pollMsgId -> { chatJid, pollMessage, optionMap, completedOptions, createdAt }
+const stsItemActionStore = new Map(); // miniPollMsgId -> { statusKey, statusSenderJid, statusMsgKey, headerMsgKey, pollMsgKey, pollMessage, chatJid, completedActions, createdAt }
 const restartPollStore = new Map(); // pollMsgId -> { pollMessage, logJid, createdAt, processed }
 const antiLinkGroups = new Set();
 
@@ -2132,6 +2140,184 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
     return;
   }
 
+  // 2b. Interactive .sts Friends Status Multi-Select Poll
+  const stsEntry = stsPollStore.get(key?.id);
+  if (stsEntry) {
+    try {
+      const aggregated = getAggregateVotesInPollMessage({
+        message: stsEntry.pollMessage,
+        pollUpdates,
+      });
+
+      pruneFriendStatuses();
+      for (const vote of aggregated) {
+        if (!Array.isArray(vote.voters) || vote.voters.length === 0) continue;
+        if (stsEntry.completedOptions.has(vote.name)) continue;
+
+        const target = stsEntry.optionMap.get(vote.name);
+        if (!target) continue;
+        stsEntry.completedOptions.add(vote.name);
+
+        const friend = friendStatusStore.get(target.senderJid);
+        if (!friend || friend.items.length === 0) continue;
+
+        // 1. Mark all cached statuses from this friend as Seen at once
+        const keysToRead = friend.items.map((item) => item.key).filter(Boolean);
+        if (keysToRead.length > 0) {
+          await sock.readMessages(keysToRead).catch((err) => {
+            console.error('[sts] Failed to mark statuses seen:', err?.message || err);
+          });
+        }
+
+        // 2. Send each cached status to the same chat where .sts was run, with Like/Delete mini-poll
+        const total = friend.items.length;
+        for (let idx = 0; idx < total; idx++) {
+          const item = friend.items[idx];
+          const content = unwrapMessage(item.rawMsg?.message);
+          if (!content) continue;
+
+          const baseCaption = `From: ${friend.senderName} (${friend.senderNumber}) [${idx + 1}/${total}]`;
+          const isImage = Boolean(content.imageMessage);
+          const isVideo = Boolean(content.videoMessage);
+          const isAudio = Boolean(content.audioMessage);
+          const statusText = !isImage && !isVideo && !isAudio ? extractText(content) : '';
+          let sentStatusMsg = null;
+          let headerMsgKey = null;
+
+          try {
+            if (isImage || isVideo || isAudio) {
+              let buffer = null;
+              try {
+                buffer = await downloadMediaMessage(
+                  item.rawMsg,
+                  'buffer',
+                  {},
+                  { logger, reuploadRequest: sock.updateMediaMessage }
+                );
+              } catch {
+                buffer = await downloadMediaMessage(
+                  { key: item.key, message: content },
+                  'buffer',
+                  {},
+                  { logger, reuploadRequest: sock.updateMediaMessage }
+                );
+              }
+              if (!buffer || buffer.length === 0) continue;
+
+              if (isImage) {
+                const mediaCap = content.imageMessage?.caption?.trim() || '';
+                const caption = mediaCap ? `${baseCaption}\n\n${mediaCap}` : baseCaption;
+                sentStatusMsg = await sock.sendMessage(target.chatJid, {
+                  image: buffer,
+                  mimetype: content.imageMessage?.mimetype || 'image/jpeg',
+                  caption,
+                });
+              } else if (isVideo) {
+                const mediaCap = content.videoMessage?.caption?.trim() || '';
+                const caption = mediaCap ? `${baseCaption}\n\n${mediaCap}` : baseCaption;
+                sentStatusMsg = await sock.sendMessage(target.chatJid, {
+                  video: buffer,
+                  mimetype: content.videoMessage?.mimetype || 'video/mp4',
+                  caption,
+                });
+              } else if (isAudio) {
+                const headerMsg = await sock.sendMessage(target.chatJid, { text: baseCaption });
+                headerMsgKey = headerMsg?.key || null;
+                sentStatusMsg = await sock.sendMessage(
+                  target.chatJid,
+                  {
+                    audio: buffer,
+                    mimetype: content.audioMessage?.mimetype || 'audio/ogg; codecs=opus',
+                    ptt: Boolean(content.audioMessage?.ptt),
+                  },
+                  headerMsg ? { quoted: headerMsg } : undefined
+                );
+              }
+            } else if (statusText) {
+              sentStatusMsg = await sock.sendMessage(target.chatJid, {
+                text: `${baseCaption}\n\n${statusText}`,
+              });
+            }
+
+            if (!sentStatusMsg?.key) continue;
+
+            const miniPollSent = await sock.sendMessage(target.chatJid, {
+              poll: {
+                name: `${friend.senderName} [${idx + 1}/${total}]`,
+                values: [STS_OPT_LIKE, STS_OPT_DELETE],
+                selectableCount: 2,
+              },
+            });
+
+            if (miniPollSent?.key?.id) {
+              while (stsItemActionStore.size >= MAX_STS_ITEM_ACTION_CACHE) {
+                stsItemActionStore.delete(stsItemActionStore.keys().next().value);
+              }
+              stsItemActionStore.set(miniPollSent.key.id, {
+                statusKey: item.key,
+                statusSenderJid: friend.senderJid,
+                statusMsgKey: sentStatusMsg.key,
+                headerMsgKey,
+                pollMsgKey: miniPollSent.key,
+                pollMessage: miniPollSent.message,
+                chatJid: target.chatJid,
+                completedActions: new Set(),
+                createdAt: Date.now(),
+              });
+            }
+          } catch (itemErr) {
+            console.error('[sts] Failed sending status item:', itemErr?.message || itemErr);
+          }
+        }
+      }
+    } catch (err) {
+      console.error('[sts-poll] Selection error:', err?.message || err);
+    }
+    return;
+  }
+
+  // 2c. Per-Status Mini-Poll (Like / Delete) — silent execution
+  const stsActionEntry = stsItemActionStore.get(key?.id);
+  if (stsActionEntry) {
+    try {
+      const aggregated = getAggregateVotesInPollMessage({
+        message: stsActionEntry.pollMessage,
+        pollUpdates,
+      });
+
+      for (const vote of aggregated) {
+        if (!Array.isArray(vote.voters) || vote.voters.length === 0) continue;
+        if (stsActionEntry.completedActions.has(vote.name)) continue;
+        stsActionEntry.completedActions.add(vote.name);
+
+        if (vote.name === STS_OPT_LIKE) {
+          const myJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
+          const statusJidList = [...new Set([stsActionEntry.statusSenderJid, myJid].filter(Boolean))];
+          await sock.sendMessage(
+            'status@broadcast',
+            { react: { text: '💚', key: stsActionEntry.statusKey } },
+            { statusJidList }
+          );
+        } else if (vote.name === STS_OPT_DELETE) {
+          if (stsActionEntry.headerMsgKey) {
+            await sock.sendMessage(stsActionEntry.chatJid, { delete: stsActionEntry.headerMsgKey }).catch(() => {});
+          }
+          if (stsActionEntry.statusMsgKey) {
+            await sock.sendMessage(stsActionEntry.chatJid, { delete: stsActionEntry.statusMsgKey }).catch(() => {});
+          }
+          if (stsActionEntry.pollMsgKey) {
+            await sock.sendMessage(stsActionEntry.chatJid, { delete: stsActionEntry.pollMsgKey }).catch(() => {});
+          }
+          stsItemActionStore.delete(key.id);
+          break;
+        }
+      }
+    } catch (err) {
+      console.error('[sts-action] Poll action error:', err?.message || err);
+    }
+    return;
+  }
+
   // 3. YouTube Top-5 Search Selection Poll
   const pollEntry = pollSelectionStore.get(key?.id);
   if (!pollEntry || pollEntry.processed) return;
@@ -2177,13 +2363,112 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
 // ---------------------------------------------------------------------------
 // 6. Auto Status Saver with Interactive Multi-Action Poll (Seen/Download/Delete)
 // ---------------------------------------------------------------------------
+function pruneFriendStatuses() {
+  const cutoff = Date.now() - FRIEND_STATUS_TTL_MS;
+  for (const [senderJid, entry] of friendStatusStore.entries()) {
+    entry.items = entry.items.filter((item) => item && item.timestamp >= cutoff);
+    if (entry.items.length === 0) {
+      friendStatusStore.delete(senderJid);
+    }
+  }
+}
+
+function recordFriendStatus(msg, senderJid, senderName, senderNumber) {
+  if (!senderJid || !msg?.key?.id) return;
+  pruneFriendStatuses();
+
+  const existing = friendStatusStore.get(senderJid);
+  if (existing) {
+    if (msg.pushName?.trim()) {
+      existing.senderName = msg.pushName.trim();
+    }
+    if (senderNumber && senderNumber !== 'Unknown') {
+      existing.senderNumber = senderNumber;
+    }
+    if (!existing.items.some((item) => item.key?.id === msg.key.id)) {
+      existing.items.push({ key: msg.key, rawMsg: msg, timestamp: Date.now() });
+    }
+    return;
+  }
+
+  friendStatusStore.set(senderJid, {
+    senderJid,
+    senderName,
+    senderNumber,
+    items: [{ key: msg.key, rawMsg: msg, timestamp: Date.now() }],
+  });
+}
+
+async function handleStsCommand(sock, msg) {
+  const chatJid = msg.key.remoteJid;
+  if (!isOwnerMessage(sock, msg)) {
+    await sock.sendMessage(
+      chatJid,
+      { text: 'Only the bot owner can use the .sts command.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  pruneFriendStatuses();
+  if (friendStatusStore.size === 0) {
+    await sock.sendMessage(
+      chatJid,
+      { text: '📭 No active friend statuses cached yet.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const friends = Array.from(friendStatusStore.values())
+    .map((friend) => ({
+      friend,
+      latestTs: Math.max(...friend.items.map((item) => item.timestamp || 0), 0),
+    }))
+    .sort((a, b) => b.latestTs - a.latestTs)
+    .slice(0, 12)
+    .map((entry) => entry.friend);
+
+  const options = [];
+  const optionMap = new Map();
+  for (let index = 0; index < friends.length; index++) {
+    const friend = friends[index];
+    const label = `${index + 1}. ${friend.senderName} (${friend.items.length})`;
+    options.push(label);
+    optionMap.set(label, { senderJid: friend.senderJid, chatJid });
+  }
+
+  const pollSent = await sock.sendMessage(
+    chatJid,
+    {
+      poll: {
+        name: '📱 Active Friend Statuses (Tap to View)',
+        values: options,
+        selectableCount: options.length,
+      },
+    },
+    { quoted: msg }
+  );
+
+  if (pollSent?.key?.id) {
+    while (stsPollStore.size >= MAX_STS_POLL_CACHE) {
+      stsPollStore.delete(stsPollStore.keys().next().value);
+    }
+    stsPollStore.set(pollSent.key.id, {
+      chatJid,
+      pollMessage: pollSent.message,
+      optionMap,
+      completedOptions: new Set(),
+      createdAt: Date.now(),
+    });
+  }
+}
+
 async function handleStatusBroadcast(sock, msg) {
   if (msg.key.fromMe) return;
 
   const ownerJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
   const ownerLid = sock.user?.lid ? jidNormalizedUser(sock.user.lid) : '';
-  const logJid = getLogJid(sock);
-  if (!logJid) return;
 
   recordLidMapping(msg.key);
   const rawParticipant =
@@ -2194,16 +2479,25 @@ async function handleStatusBroadcast(sock, msg) {
   }
 
   const content = unwrapMessage(msg.message);
-  if (!content) return;
+  if (!content || content.protocolMessage) return;
 
   const isImage = Boolean(content.imageMessage);
   const isVideo = Boolean(content.videoMessage);
-  const statusText = !isImage && !isVideo ? extractText(content) : '';
+  const isAudio = Boolean(content.audioMessage);
+  const statusText = !isImage && !isVideo && !isAudio ? extractText(content) : '';
+  if (!isImage && !isVideo && !isAudio && !statusText) return;
+
+  const senderNumber = resolveSenderNumber(senderJid, msg.key);
+  const senderName = msg.pushName?.trim() || senderNumber;
+
+  // Record every incoming non-protocol friend status into the 24-hour cache for .sts
+  recordFriendStatus(msg, senderJid, senderName, senderNumber);
+
+  const logJid = getLogJid(sock);
+  if (!logJid) return;
   if (!isImage && !isVideo && !statusText) return;
 
   const mediaContent = isImage ? content.imageMessage : isVideo ? content.videoMessage : null;
-  const senderName = msg.pushName?.trim() || 'Unknown Contact';
-  const senderNumber = resolveSenderNumber(senderJid, msg.key);
   const originalCaption = mediaContent?.caption?.trim() || statusText;
 
   const captionLines = [
@@ -4540,6 +4834,7 @@ async function handleMenuCommand(sock, msg) {
     `   • Anti-Delete (ON)`,
     `   • Anti-Edit (ON)`,
     `   • ${p}save (reply Status)`,
+    `   • ${p}sts (friends status viewer)`,
     ``,
     `4. 🛠️ *UTILITIES & PROFILE*`,
     `   • ${p}fulldp / ${p}fullpp (reply image)`,
@@ -4616,6 +4911,8 @@ async function startBot() {
     getMessage: async (key) =>
       restartPollStore.get(key?.id)?.pollMessage ||
       statusPollStore.get(key?.id)?.pollMessage ||
+      stsPollStore.get(key?.id)?.pollMessage ||
+      stsItemActionStore.get(key?.id)?.pollMessage ||
       pollSelectionStore.get(key?.id)?.pollMessage ||
       messageCache.get(key?.id)?.rawMsg?.message ||
       undefined,
@@ -4937,6 +5234,9 @@ async function startBot() {
             break;
           case 'save':
             await handleSaveStatusCommand(sock, msg);
+            break;
+          case 'sts':
+            await handleStsCommand(sock, msg);
             break;
           case 'jid':
             await handleJidCommand(sock, msg);
