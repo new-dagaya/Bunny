@@ -158,18 +158,50 @@ app.get('/', (_req, res) => {
   res.status(200).send('Bot is Running!');
 });
 
-app.get('/health', (_req, res) => {
+const healthHandler = (_req, res) => {
   res.status(200).json({
+    status: 'alive',
     ok: true,
     bot: BOT_NAME,
     whatsapp: isConnected ? 'connected' : 'connecting',
     cachedMessages: messageCache.size,
+    uptime: process.uptime(),
     uptimeSeconds: Math.floor(process.uptime()),
   });
-});
+};
+
+app.get('/health', healthHandler);
+app.get('/ping', healthHandler);
+
+const SELF_PING_INTERVAL_MS = 14 * 60 * 1000; // 14 minutes (prevents 60m Koyeb sleep)
+let selfPingTimer = null;
+
+function resolveSelfHealthUrl() {
+  const koyebDomain = (process.env.KOYEB_PUBLIC_DOMAIN || '').trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  if (koyebDomain) return `https://${koyebDomain}/health`;
+
+  const explicitUrl = (process.env.APP_URL || process.env.PUBLIC_URL || '').trim().replace(/\/+$/, '');
+  if (explicitUrl) {
+    const normalized = /^https?:\/\//i.test(explicitUrl) ? explicitUrl : `https://${explicitUrl}`;
+    return `${normalized}/health`;
+  }
+
+  return `http://127.0.0.1:${PORT}/health`;
+}
 
 const server = app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[http] ${BOT_NAME} uptime server listening on port ${PORT}`);
+  const selfHealthUrl = resolveSelfHealthUrl();
+  console.log(`[http] ${BOT_NAME} uptime server listening on port ${PORT} | self-ping=${selfHealthUrl}`);
+
+  if (selfPingTimer) clearInterval(selfPingTimer);
+  selfPingTimer = setInterval(async () => {
+    try {
+      await axios.get(selfHealthUrl, { timeout: 10_000 });
+    } catch {
+      // Silent keep-alive failure — never crash the bot
+    }
+  }, SELF_PING_INTERVAL_MS);
+  if (typeof selfPingTimer.unref === 'function') selfPingTimer.unref();
 });
 
 // ---------------------------------------------------------------------------
@@ -1131,43 +1163,86 @@ async function handleFacebookCommand(sock, msg, rawUrl) {
   }
 }
 
-function normalizeInstagramMediaList(payload) {
-  const data = payload?.data ?? payload?.result ?? payload;
-  const rawList = Array.isArray(data)
-    ? data
-    : Array.isArray(data?.data)
-      ? data.data
-      : Array.isArray(data?.result)
-        ? data.result
-        : Array.isArray(data?.url)
-          ? data.url
-          : Array.isArray(data?.media)
-            ? data.media
-            : data && typeof data === 'object'
-              ? [data]
-              : [];
+const IG_BROWSER_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+const IG_FETCH_HEADERS = {
+  'User-Agent': IG_BROWSER_UA,
+  Referer: 'https://www.instagram.com/',
+};
 
+function cleanInstagramUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    // Drop tracking query params (?igsh=..., ?dmpr=..., ?utm_source=..., etc.) and hash
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return rawUrl.split('?')[0].split('#')[0];
+  }
+}
+
+function isLikelyInstagramMediaUrl(url) {
+  if (!isHttpUrl(url)) return false;
+  // Exclude Instagram webpage links themselves
+  if (/^https?:\/\/(?:www\.)?(?:instagram\.com|instagr\.am)\/(?:p|reel|reels|tv|stories|share)\//i.test(url)) {
+    return false;
+  }
+  return true;
+}
+
+function extractInstagramUrlsDeep(node, results = [], seen = new Set(), depth = 0, hintType = '') {
+  if (node == null || depth > 8 || results.length >= 20) return results;
+
+  if (typeof node === 'string') {
+    const candidate = node.trim();
+    const isDirectMediaExt = /\.(?:mp4|jpg|jpeg|webp)(?:[?#]|$)/i.test(candidate);
+    if (isDirectMediaExt && isLikelyInstagramMediaUrl(candidate) && !seen.has(candidate)) {
+      seen.add(candidate);
+      results.push({ url: candidate, hintType });
+    }
+    return results;
+  }
+
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      extractInstagramUrlsDeep(item, results, seen, depth + 1, hintType);
+    }
+    return results;
+  }
+
+  if (typeof node === 'object') {
+    const localHint = String(
+      node.type || node.mediaType || node.media_type || node.mimetype || node.mimeType || hintType || ''
+    ).toLowerCase();
+
+    // Prioritize explicit media URL keys first (handles signed CDN URLs without .mp4/.jpg suffix)
+    for (const key of ['video_url', 'video', 'download_url', 'downloadUrl', 'image_url', 'url', 'link']) {
+      const val = node[key];
+      if (typeof val === 'string' && isLikelyInstagramMediaUrl(val.trim()) && !seen.has(val.trim())) {
+        const cleanVal = val.trim();
+        // Skip thumbnail/avatar keys handled separately; accept explicit media fields
+        seen.add(cleanVal);
+        results.push({ url: cleanVal, hintType: localHint });
+      }
+    }
+
+    for (const [key, val] of Object.entries(node)) {
+      if (/^(thumbnail|thumb|avatar|profile_pic|cover|icon)$/i.test(key)) continue;
+      if (val && (typeof val === 'object' || typeof val === 'string')) {
+        extractInstagramUrlsDeep(val, results, seen, depth + 1, localHint);
+      }
+    }
+  }
+
+  return results;
+}
+
+function normalizeInstagramMediaList(payload, preferredRoot = null) {
+  const roots = [preferredRoot, payload].filter((r) => r != null);
   const items = [];
   const seen = new Set();
-  for (const entry of rawList) {
-    let url = null;
-    let hintType = '';
-    if (typeof entry === 'string') {
-      url = entry;
-    } else if (entry && typeof entry === 'object') {
-      url =
-        entry.url ||
-        entry.download_url ||
-        entry.video_url ||
-        entry.image_url ||
-        entry.video ||
-        entry.link;
-      hintType = String(entry.type || entry.mediaType || entry.mimetype || entry.mimeType || '').toLowerCase();
-    }
-    if (isHttpUrl(url) && !seen.has(url)) {
-      seen.add(url);
-      items.push({ url, hintType });
-    }
+  for (const root of roots) {
+    extractInstagramUrlsDeep(root, items, seen, 0, '');
+    if (items.length > 0) break;
   }
   return items;
 }
@@ -1175,9 +1250,7 @@ function normalizeInstagramMediaList(payload) {
 async function sendInstagramMediaItems(sock, chatJid, msg, items) {
   let sentCount = 0;
   for (const item of items.slice(0, 10)) {
-    const media = await fetchMediaWithLimit(item.url, MAX_VIDEO_BYTES, 60_000, {
-      'User-Agent': DESKTOP_USER_AGENT,
-    });
+    const media = await fetchMediaWithLimit(item.url, MAX_VIDEO_BYTES, 60_000, IG_FETCH_HEADERS);
     if (!media || !isValidMediaBuffer(media.buffer, 10 * 1024, media.contentType)) continue;
 
     if (sentCount > 0) {
@@ -1187,7 +1260,7 @@ async function sendInstagramMediaItems(sock, chatJid, msg, items) {
     const isVideo =
       item.hintType.includes('video') ||
       media.contentType.includes('video') ||
-      /\.mp4(\?|$)/i.test(item.url);
+      /\.mp4(?:[?#]|$)/i.test(item.url);
 
     const caption = sentCount === 0 ? 'Downloaded via Bunny Bot' : undefined;
     if (isVideo) {
@@ -1212,7 +1285,7 @@ async function sendInstagramMediaItems(sock, chatJid, msg, items) {
   return sentCount;
 }
 
-// Instagram Downloader: /share/ redirect resolve -> btch primary -> secondary APIs -> yt-dlp fallback
+// 6-Source Instagram Multi-API Fallback Chain + yt-dlp Fallback
 async function handleInstagramCommand(sock, msg, rawUrl) {
   const chatJid = msg.key.remoteJid;
   const trimmedUrl = (rawUrl || '').trim();
@@ -1228,7 +1301,7 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
 
   await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
 
-  // Resolve /share/ redirects first, then strip tracking query params
+  // Follow /share/ redirects first, then strip tracking query parameters
   let resolvedUrl = trimmedUrl;
   if (/\/share\//i.test(trimmedUrl)) {
     try {
@@ -1236,7 +1309,7 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
         maxRedirects: 5,
         validateStatus: () => true,
         timeout: 15_000,
-        headers: { 'User-Agent': DESKTOP_USER_AGENT },
+        headers: { 'User-Agent': IG_BROWSER_UA },
         responseType: 'stream',
       });
       resolvedUrl = redirectRes.request?.res?.responseUrl || trimmedUrl;
@@ -1245,68 +1318,66 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
       console.warn('[ig] /share/ redirect resolve skipped:', err?.message || err);
     }
   }
-  const cleanUrl = resolvedUrl.split('?')[0];
+  const cleanUrl = cleanInstagramUrl(resolvedUrl);
 
-  // Primary: btch-downloader-api-green.vercel.app
-  try {
-    const primaryEndpoint = `https://btch-downloader-api-green.vercel.app/api/download/instagram?url=${encodeURIComponent(cleanUrl)}`;
-    const res = await fetch(primaryEndpoint, {
-      headers: { Accept: 'application/json', 'User-Agent': DESKTOP_USER_AGENT },
-      signal: AbortSignal.timeout(30_000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const json = await res.json();
-    const rawMedia = json?.normalized?.media;
-    const items = Array.isArray(rawMedia) && rawMedia.length > 0
-      ? rawMedia
-          .map((m) =>
-            typeof m === 'string'
-              ? { url: m, hintType: '' }
-              : {
-                  url: m?.url || m?.download_url || m?.link,
-                  hintType: String(m?.type || m?.mediaType || m?.mimetype || '').toLowerCase(),
-                }
-          )
-          .filter((item) => isHttpUrl(item.url))
-      : normalizeInstagramMediaList(json);
-    if (items.length === 0) throw new Error('Primary API returned no media items.');
-    const sent = await sendInstagramMediaItems(sock, chatJid, msg, items);
-    if (sent === 0) throw new Error('Primary API media items failed validation.');
-    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
-    return;
-  } catch (err) {
-    console.warn('[ig] Primary btch API failed:', err?.message || err);
-  }
-
-  // Secondary API fallbacks
-  const igApis = [
-    `https://api.siputzx.my.id/api/d/igdl?url=${encodeURIComponent(cleanUrl)}`,
-    `https://api.vreden.my.id/api/igdownload?url=${encodeURIComponent(cleanUrl)}`,
-    `https://api.agatz.xyz/api/instagram?url=${encodeURIComponent(cleanUrl)}`,
+  const igSources = [
+    {
+      name: 'btch',
+      url: `https://btch-downloader-api-green.vercel.app/api/download/instagram?url=${encodeURIComponent(cleanUrl)}`,
+      pick: (data) => data?.normalized?.media ?? data?.result ?? data,
+    },
+    {
+      name: 'siputzx',
+      url: `https://api.siputzx.my.id/api/d/igdl?url=${encodeURIComponent(cleanUrl)}`,
+      pick: (data) => data?.data ?? data,
+    },
+    {
+      name: 'eliteprotech',
+      url: `https://api.eliteprotech.site/download/instagram?url=${encodeURIComponent(cleanUrl)}`,
+      pick: (data) => data?.result ?? data?.url ?? data?.data ?? data,
+    },
+    {
+      name: 'nexoracle',
+      url: `https://api.nexoracle.com/downloader/insta?apikey=free&url=${encodeURIComponent(cleanUrl)}`,
+      pick: (data) => data?.result ?? data,
+    },
+    {
+      name: 'ryzendesu',
+      url: `https://api.ryzendesu.vip/api/downloader/igdl?url=${encodeURIComponent(cleanUrl)}`,
+      pick: (data) => data?.data ?? data,
+    },
+    {
+      name: 'akuari',
+      url: `https://api.akuari.my.id/downloader/igdl?link=${encodeURIComponent(cleanUrl)}`,
+      pick: (data) => data?.respon ?? data,
+    },
   ];
 
-  for (const endpoint of igApis) {
+  // Steps 1–6: Sequential API fallback chain (15s timeout each)
+  for (let i = 0; i < igSources.length; i += 1) {
+    const source = igSources[i];
     try {
-      const res = await fetch(endpoint, {
-        headers: { Accept: 'application/json', 'User-Agent': MOBILE_USER_AGENT },
-        signal: AbortSignal.timeout(25_000),
+      const res = await fetch(source.url, {
+        headers: { Accept: 'application/json', 'User-Agent': IG_BROWSER_UA },
+        signal: AbortSignal.timeout(15_000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const json = await res.json();
-      const items = normalizeInstagramMediaList(json);
-      if (items.length === 0) throw new Error('API returned no media items.');
+      const preferred = source.pick(json);
+      const items = normalizeInstagramMediaList(json, preferred);
+      if (items.length === 0) throw new Error('No direct media URLs extracted.');
       const sent = await sendInstagramMediaItems(sock, chatJid, msg, items);
-      if (sent === 0) throw new Error('All media items failed > 10 KB validation.');
+      if (sent === 0) throw new Error('All extracted media URLs failed download/validation.');
       await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
       return;
     } catch (err) {
-      console.warn(`[ig] API failed (${endpoint.split('?')[0]}):`, err?.message || err);
+      console.warn(`[ig] Source ${i + 1} (${source.name}) failed:`, err?.message || err);
     }
   }
 
-  // Final fallback: yt-dlp --force-ipv4 with desktop User-Agent
+  // Step 7: Final yt-dlp fallback into /tmp (cleaned up in finally)
   try {
-    const buffer = await downloadVideoWithYtDlp(cleanUrl, ['--user-agent', DESKTOP_USER_AGENT]);
+    const buffer = await downloadVideoWithYtDlp(cleanUrl, ['--user-agent', IG_BROWSER_UA]);
     await sock.sendMessage(
       chatJid,
       { video: buffer, mimetype: 'video/mp4', caption: 'Downloaded via Bunny Bot' },
@@ -1314,7 +1385,7 @@ async function handleInstagramCommand(sock, msg, rawUrl) {
     );
     await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
   } catch (err) {
-    console.error('[ig] All Instagram sources failed:', err?.message || err);
+    console.error('[ig] All 7 Instagram sources failed:', err?.message || err);
     await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
     await sock
       .sendMessage(
@@ -4714,6 +4785,10 @@ function shutdown(signal) {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
+  }
+  if (selfPingTimer) {
+    clearInterval(selfPingTimer);
+    selfPingTimer = null;
   }
   try {
     activeSocket?.end?.(undefined);
