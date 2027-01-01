@@ -19,7 +19,7 @@ RUN npm install --legacy-peer-deps
 COPY bot/ ./
 
 ENV PORT=8000
-ENV NODE_OPTIONS="--max-old-space-size=400"
+ENV NODE_OPTIONS="--max-old-space-size=320"
 EXPOSE 8000
 
 CMD ["node", "index.js"]

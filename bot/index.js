@@ -57,11 +57,15 @@ const MOBILE_USER_AGENT =
 
 const MAX_VIDEO_BYTES = 60 * 1024 * 1024; // 60 MB limit to protect 512 MB RAM
 const MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB image safety limit
-const MAX_MESSAGE_CACHE = 2000; // Bounded store for Anti-Delete & Anti-Edit
-const MAX_POLL_CACHE = 100;
-const MAX_STATUS_POLL_CACHE = 200;
+const MAX_MESSAGE_CACHE = 600; // Bounded store for Anti-Delete & Anti-Edit (trimmed for Koyeb 512 MB)
+const MESSAGE_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2-hour TTL eviction for messageCache
+const MAX_POLL_CACHE = 60;
+const MAX_STATUS_POLL_CACHE = 40;
+const STATUS_CACHE_DIR = path.join(os.tmpdir(), 'bunny_status');
+const MAX_FRIEND_STATUS_SENDERS = 60;
+const MAX_FRIEND_STATUS_ITEMS = 15;
 const POLL_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000; // 6 hours
+const CLEANUP_INTERVAL_MS = 60 * 60 * 1000; // 1 hour (keeps /tmp & caches lean on Koyeb 512 MB)
 const TEMP_MAX_AGE_MS = 30 * 60 * 1000; // 30 minutes
 const RESOURCE_CHECK_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
 const ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
@@ -83,7 +87,81 @@ const CLEANUP_EXTS = new Set([
 ]);
 
 const WebpImage = webp?.Image || webp?.default?.Image;
-const execFileAsync = promisify(execFile);
+const rawExecFileAsync = promisify(execFile);
+const HEAVY_BINARIES = new Set(['ffmpeg', 'yt-dlp']);
+
+// Lightweight zero-dependency semaphore to cap heavy CPU/RAM concurrency on Koyeb 512 MB
+function createSemaphore(maxConcurrent) {
+  let active = 0;
+  const queue = [];
+  const next = () => {
+    if (active >= maxConcurrent || queue.length === 0) return;
+    active += 1;
+    const { fn, resolve, reject } = queue.shift();
+    Promise.resolve()
+      .then(fn)
+      .then(resolve, reject)
+      .finally(() => {
+        active -= 1;
+        next();
+      });
+  };
+  return {
+    run: (fn) =>
+      new Promise((resolve, reject) => {
+        queue.push({ fn, resolve, reject });
+        next();
+      }),
+    get active() {
+      return active;
+    },
+    get pending() {
+      return queue.length;
+    },
+  };
+}
+
+const heavyJobSemaphore = createSemaphore(1); // Max 1 concurrent ffmpeg / yt-dlp process
+const downloadSemaphore = createSemaphore(2); // Max 2 concurrent media downloads
+
+function execFileAsync(file, args, options) {
+  if (HEAVY_BINARIES.has(String(file || '').toLowerCase())) {
+    return heavyJobSemaphore.run(() => rawExecFileAsync(file, args, options));
+  }
+  return rawExecFileAsync(file, args, options);
+}
+
+// Safely parse Baileys protobuf fileLength (number | string | Long)
+function getDeclaredFileLength(mediaNode) {
+  const fl = mediaNode?.fileLength;
+  if (fl == null) return 0;
+  if (typeof fl === 'number') return Number.isFinite(fl) ? fl : 0;
+  if (typeof fl === 'string') {
+    const n = Number(fl);
+    return Number.isFinite(n) ? n : 0;
+  }
+  if (typeof fl.toNumber === 'function') {
+    const n = fl.toNumber();
+    return Number.isFinite(n) ? n : 0;
+  }
+  if (typeof fl.low === 'number') {
+    const high = typeof fl.high === 'number' ? fl.high : 0;
+    return high * 0x100000000 + (fl.low >>> 0);
+  }
+  return 0;
+}
+
+function assertMediaWithinLimit(mediaNode, mediaType) {
+  const declared = getDeclaredFileLength(mediaNode);
+  if (declared <= 0) return;
+  const limit = mediaType === 'image' ? MAX_IMAGE_BYTES : MAX_VIDEO_BYTES;
+  if (declared > limit) {
+    throw new Error(
+      `Media (${(declared / 1024 / 1024).toFixed(1)} MB) exceeds ${(limit / 1024 / 1024).toFixed(0)} MB Koyeb safety limit.`
+    );
+  }
+}
+
 const logger = pino({ level: LOG_LEVEL });
 
 const DESKTOP_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
@@ -97,10 +175,10 @@ const MAX_MEDIAFIRE_BYTES = 100 * 1024 * 1024; // 100 MB safety cap for .mediafi
 const MAX_DLA_BYTES = 80 * 1024 * 1024; // 80 MB safety cap for universal downloader
 const MAX_MEDIA_TOOL_BYTES = 25 * 1024 * 1024; // 25 MB safety cap for .rotate / .cut / .trim
 const MAX_REVERSE_BYTES = 15 * 1024 * 1024; // 15 MB safety cap for .reverse (buffers frames in RAM)
-const MAX_VIEW_ONCE_CACHE = 100; // Max 100 decrypted view-once items in bounded /tmp/bunny_vo + memory
-const MAX_VO_MEMORY_BUFFER_BYTES = 2 * 1024 * 1024; // Keep buffers <= 2 MB in RAM; larger stay on /tmp/bunny_vo disk
+const MAX_VIEW_ONCE_CACHE = 50; // Max 50 decrypted view-once items in bounded /tmp/bunny_vo + memory
+const MAX_VO_MEMORY_BUFFER_BYTES = 512 * 1024; // Keep only tiny buffers (<= 512 KB) in RAM; larger stay in /tmp/bunny_vo
 const VO_CACHE_DIR = path.join(os.tmpdir(), 'bunny_vo');
-const MAX_LID_MAP = 1000;
+const MAX_LID_MAP = 600;
 const MAX_EDIT_DEDUP = 500;
 const FRIEND_STATUS_TTL_MS = 24 * 60 * 60 * 1000; // 24-hour friend status cache TTL
 const MAX_STS_POLL_CACHE = 100;
@@ -266,12 +344,62 @@ async function cleanupDirectory(dirPath, cutoffMs, isRoot = false) {
   return deletedCount;
 }
 
+function pruneMessageCache() {
+  const cutoff = Date.now() - MESSAGE_CACHE_TTL_MS;
+  for (const [key, entry] of messageCache.entries()) {
+    if (!entry || entry.timestamp < cutoff) {
+      messageCache.delete(key);
+    }
+  }
+  while (messageCache.size > MAX_MESSAGE_CACHE) {
+    messageCache.delete(messageCache.keys().next().value);
+  }
+}
+
+async function pruneStatusCacheDir(olderThanMs = 0) {
+  let deleted = 0;
+  let entries;
+  try {
+    entries = await fs.readdir(STATUS_CACHE_DIR, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const files = [];
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const fullPath = path.join(STATUS_CACHE_DIR, entry.name);
+    try {
+      const stat = await fs.stat(fullPath);
+      files.push({ fullPath, mtimeMs: stat.mtimeMs });
+    } catch {
+      // Ignore vanished file
+    }
+  }
+  files.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  let remaining = files.length;
+  for (const file of files) {
+    const overLimit = remaining > MAX_STATUS_POLL_CACHE;
+    const tooOld = olderThanMs > 0 && file.mtimeMs < olderThanMs;
+    if (!overLimit && !tooOld) continue;
+    await fs.unlink(file.fullPath).catch(() => {});
+    deleted += 1;
+    remaining -= 1;
+  }
+  return deleted;
+}
+
 async function cleanupTmpMedia() {
   const cutoffMs = Date.now() - TEMP_MAX_AGE_MS;
   const removed = await cleanupDirectory('/tmp', cutoffMs, true);
   const voRemoved = await pruneVoCacheDir(Date.now() - 24 * 60 * 60 * 1000);
-  if (removed > 0 || voRemoved > 0) {
-    console.log(`[cleanup] Removed ${removed} stale /tmp media file(s) and ${voRemoved} old bunny_vo file(s).`);
+  const statusRemoved = await pruneStatusCacheDir(Date.now() - 6 * 60 * 60 * 1000);
+  pruneMessageCache();
+  pruneFriendStatuses();
+  if (typeof pruneAStickerAudioCache === 'function') pruneAStickerAudioCache();
+  if (removed > 0 || voRemoved > 0 || statusRemoved > 0) {
+    console.log(
+      `[cleanup] Removed ${removed} /tmp, ${voRemoved} bunny_vo, ${statusRemoved} bunny_status stale file(s).`
+    );
   }
 }
 
@@ -1101,6 +1229,10 @@ async function downloadVideoWithYtDlp(url, extraArgs = []) {
     const files = await fs.readdir(tempDir);
     const targetFile = files.find((f) => /\.mp4$/i.test(f)) || files[0];
     if (!targetFile) throw new Error('yt-dlp produced no output file.');
+    const stat = await fs.stat(path.join(tempDir, targetFile));
+    if (stat.size > MAX_VIDEO_BYTES) {
+      throw new Error(`yt-dlp output (${(stat.size / 1024 / 1024).toFixed(1)} MB) exceeds 60 MB limit.`);
+    }
     const buffer = await fs.readFile(path.join(tempDir, targetFile));
     if (!isValidMediaBuffer(buffer, 10 * 1024)) {
       throw new Error('yt-dlp output failed media validation.');
@@ -2184,17 +2316,35 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
             { statusJidList }
           );
         } else if (vote.name === STATUS_OPT_DOWNLOAD) {
-          if (statusEntry.mediaType === 'image' && statusEntry.mediaBuffer) {
+          let payload = null;
+          if (statusEntry.mediaPath && existsSync(statusEntry.mediaPath)) {
+            payload = { url: statusEntry.mediaPath };
+          } else if (statusEntry.mediaType === 'image' || statusEntry.mediaType === 'video') {
+            // Re-download on demand if temp file was pruned (avoids pinning buffers in RAM)
+            const redl = await downloadSemaphore
+              .run(() =>
+                downloadMediaMessage(
+                  { key: statusEntry.statusKey, message: statusEntry.statusMessageRef },
+                  'buffer',
+                  {},
+                  { logger, reuploadRequest: sock.updateMediaMessage }
+                )
+              )
+              .catch(() => null);
+            if (redl?.length) payload = redl;
+          }
+
+          if (statusEntry.mediaType === 'image' && payload) {
             await sock.sendMessage(statusEntry.logJid, {
-              image: statusEntry.mediaBuffer,
+              image: payload,
               mimetype: statusEntry.mimetype || 'image/jpeg',
               fileName: `status-${Date.now()}.jpg`,
               viewOnce: false,
               caption: statusEntry.caption || undefined,
             });
-          } else if (statusEntry.mediaType === 'video' && statusEntry.mediaBuffer) {
+          } else if (statusEntry.mediaType === 'video' && payload) {
             await sock.sendMessage(statusEntry.logJid, {
-              video: statusEntry.mediaBuffer,
+              video: payload,
               mimetype: statusEntry.mimetype || 'video/mp4',
               fileName: `status-${Date.now()}.mp4`,
               viewOnce: false,
@@ -2210,6 +2360,9 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
           }
           if (statusEntry.pollMsgKey) {
             await sock.sendMessage(statusEntry.logJid, { delete: statusEntry.pollMsgKey }).catch(() => {});
+          }
+          if (statusEntry.mediaPath) {
+            await fs.unlink(statusEntry.mediaPath).catch(() => {});
           }
           statusPollStore.delete(key.id);
           break;
@@ -2448,9 +2601,15 @@ function pruneFriendStatuses() {
   const cutoff = Date.now() - FRIEND_STATUS_TTL_MS;
   for (const [senderJid, entry] of friendStatusStore.entries()) {
     entry.items = entry.items.filter((item) => item && item.timestamp >= cutoff);
+    if (entry.items.length > MAX_FRIEND_STATUS_ITEMS) {
+      entry.items = entry.items.slice(-MAX_FRIEND_STATUS_ITEMS);
+    }
     if (entry.items.length === 0) {
       friendStatusStore.delete(senderJid);
     }
+  }
+  while (friendStatusStore.size > MAX_FRIEND_STATUS_SENDERS) {
+    friendStatusStore.delete(friendStatusStore.keys().next().value);
   }
 }
 
@@ -2468,7 +2627,13 @@ function recordFriendStatus(msg, senderJid, senderName, senderNumber) {
     }
     if (!existing.items.some((item) => item.key?.id === msg.key.id)) {
       existing.items.push({ key: msg.key, rawMsg: msg, timestamp: Date.now() });
+      if (existing.items.length > MAX_FRIEND_STATUS_ITEMS) {
+        existing.items = existing.items.slice(-MAX_FRIEND_STATUS_ITEMS);
+      }
     }
+    // Move sender to newest position for fair LRU eviction
+    friendStatusStore.delete(senderJid);
+    friendStatusStore.set(senderJid, existing);
     return;
   }
 
@@ -2478,6 +2643,7 @@ function recordFriendStatus(msg, senderJid, senderName, senderNumber) {
     senderNumber,
     items: [{ key: msg.key, rawMsg: msg, timestamp: Date.now() }],
   });
+  pruneFriendStatuses();
 }
 
 async function handleStsCommand(sock, msg) {
@@ -2596,11 +2762,14 @@ async function handleStatusBroadcast(sock, msg) {
     let forwardedMsg = null;
 
     if (isImage || isVideo) {
-      buffer = await downloadMediaMessage(
-        msg,
-        'buffer',
-        {},
-        { logger, reuploadRequest: sock.updateMediaMessage }
+      assertMediaWithinLimit(mediaContent, isImage ? 'image' : 'video');
+      buffer = await downloadSemaphore.run(() =>
+        downloadMediaMessage(
+          msg,
+          'buffer',
+          {},
+          { logger, reuploadRequest: sock.updateMediaMessage }
+        )
       );
       if (!buffer || buffer.length === 0) return;
 
@@ -2628,23 +2797,44 @@ async function handleStatusBroadcast(sock, msg) {
     });
 
     if (pollSent?.key?.id) {
+      // Save status media to bounded /tmp/bunny_status disk cache instead of pinning Buffers in RAM
+      let mediaPath = '';
+      if (buffer && buffer.length > 0 && (isImage || isVideo)) {
+        try {
+          await fs.mkdir(STATUS_CACHE_DIR, { recursive: true });
+          const safePollId = sanitizeVoId(pollSent.key.id);
+          if (safePollId) {
+            mediaPath = path.join(STATUS_CACHE_DIR, `${safePollId}.${isImage ? 'jpg' : 'mp4'}`);
+            await fs.writeFile(mediaPath, buffer);
+          }
+        } catch (diskErr) {
+          console.warn('[status] Temp media write failed:', diskErr?.message || diskErr);
+          mediaPath = '';
+        }
+      }
+
       while (statusPollStore.size >= MAX_STATUS_POLL_CACHE) {
-        statusPollStore.delete(statusPollStore.keys().next().value);
+        const oldestKey = statusPollStore.keys().next().value;
+        const oldest = statusPollStore.get(oldestKey);
+        statusPollStore.delete(oldestKey);
+        if (oldest?.mediaPath) fs.unlink(oldest.mediaPath).catch(() => {});
       }
       statusPollStore.set(pollSent.key.id, {
         statusKey: msg.key,
         statusSenderJid: senderJid,
+        statusMessageRef: content,
         forwardedMsgKey: forwardedMsg?.key || null,
         pollMsgKey: pollSent.key,
         pollMessage: pollSent.message,
         logJid,
-        mediaBuffer: buffer,
+        mediaPath,
         mimetype,
         caption: originalCaption || '',
         mediaType,
         completedActions: new Set(),
         createdAt: Date.now(),
       });
+      await pruneStatusCacheDir().catch(() => {});
     }
 
     console.log(`[status] Saved ${mediaType} status from ${senderName} (${senderNumber}) with action poll.`);
@@ -3190,39 +3380,42 @@ async function handleViewOnceMessage(sock, msg) {
     }
   }
 
-  // Download stream directly via downloadContentFromMessage + streamToBuffer
+  // Download stream directly via downloadContentFromMessage + streamToBuffer (bounded by downloadSemaphore & size caps)
   // Fallbacks: (1) original wrapped msg, (2) unwrapped direct media node (handles both viewOnceMessageV2 & viewOnce: true)
   if (!buffer || buffer.length === 0) {
     try {
-      try {
-        const stream = await downloadContentFromMessage(mediaNode, mediaType);
-        buffer = await streamToBuffer(stream);
-      } catch (streamErr) {
-        console.warn(
-          `[view-once] downloadContentFromMessage failed for ${msgId}, retrying downloadMediaMessage:`,
-          streamErr?.message || streamErr
-        );
+      assertMediaWithinLimit(mediaNode, mediaType);
+      buffer = await downloadSemaphore.run(async () => {
         try {
-          buffer = await downloadMediaMessage(
-            msg,
-            'buffer',
-            {},
-            { logger, reuploadRequest: sock.updateMediaMessage }
-          );
-        } catch (wrappedErr) {
+          const stream = await downloadContentFromMessage(mediaNode, mediaType);
+          return await streamToBuffer(stream);
+        } catch (streamErr) {
           console.warn(
-            `[view-once] Wrapped downloadMediaMessage failed for ${msgId}, retrying unwrapped node:`,
-            wrappedErr?.message || wrappedErr
+            `[view-once] downloadContentFromMessage failed for ${msgId}, retrying downloadMediaMessage:`,
+            streamErr?.message || streamErr
           );
-          const mediaKeyName = `${mediaType}Message`;
-          buffer = await downloadMediaMessage(
-            { key: msg.key, message: { [mediaKeyName]: mediaNode } },
-            'buffer',
-            {},
-            { logger, reuploadRequest: sock.updateMediaMessage }
-          );
+          try {
+            return await downloadMediaMessage(
+              msg,
+              'buffer',
+              {},
+              { logger, reuploadRequest: sock.updateMediaMessage }
+            );
+          } catch (wrappedErr) {
+            console.warn(
+              `[view-once] Wrapped downloadMediaMessage failed for ${msgId}, retrying unwrapped node:`,
+              wrappedErr?.message || wrappedErr
+            );
+            const mediaKeyName = `${mediaType}Message`;
+            return await downloadMediaMessage(
+              { key: msg.key, message: { [mediaKeyName]: mediaNode } },
+              'buffer',
+              {},
+              { logger, reuploadRequest: sock.updateMediaMessage }
+            );
+          }
         }
-      }
+      });
       if (buffer && buffer.length > 0) {
         await saveViewOnceEntry(
           msgId,
@@ -3622,9 +3815,7 @@ function cacheIncomingMessage(msg) {
     timestamp: Date.now(),
   });
 
-  while (messageCache.size > MAX_MESSAGE_CACHE) {
-    messageCache.delete(messageCache.keys().next().value);
-  }
+  pruneMessageCache();
 }
 
 async function recoverDeletedMessage(sock, targetKey) {
@@ -3877,11 +4068,16 @@ async function downloadQuotedMedia(sock, msg, contextInfo, quotedUnwrapped) {
     id: contextInfo.stanzaId,
     participant: contextInfo.participant || undefined,
   };
-  return downloadMediaMessage(
-    { key: quotedKey, message: quotedUnwrapped },
-    'buffer',
-    {},
-    { logger, reuploadRequest: sock.updateMediaMessage }
+  if (quotedUnwrapped?.imageMessage) assertMediaWithinLimit(quotedUnwrapped.imageMessage, 'image');
+  if (quotedUnwrapped?.videoMessage) assertMediaWithinLimit(quotedUnwrapped.videoMessage, 'video');
+  if (quotedUnwrapped?.audioMessage) assertMediaWithinLimit(quotedUnwrapped.audioMessage, 'audio');
+  return downloadSemaphore.run(() =>
+    downloadMediaMessage(
+      { key: quotedKey, message: quotedUnwrapped },
+      'buffer',
+      {},
+      { logger, reuploadRequest: sock.updateMediaMessage }
+    )
   );
 }
 
@@ -4220,23 +4416,27 @@ async function resolveQuotedToolMedia(sock, msg, allowedTypes) {
   const picked = pick(quotedUnwrapped) || pick(cachedInner);
   if (!picked) return null;
 
+  assertMediaWithinLimit(picked.node, picked.mediaType);
+
   let buffer = null;
-  try {
-    const stream = await downloadContentFromMessage(picked.node, picked.mediaType);
-    buffer = await streamToBuffer(stream);
-  } catch {
-    const quotedKey = {
-      remoteJid: cachedRaw?.key?.remoteJid || contextInfo?.remoteJid || chatJid,
-      id: contextInfo?.stanzaId || msg.key.id,
-      participant: cachedRaw?.key?.participant || contextInfo?.participant || undefined,
-    };
-    buffer = await downloadMediaMessage(
-      { key: quotedKey, message: { [`${picked.mediaType}Message`]: picked.node } },
-      'buffer',
-      {},
-      { logger, reuploadRequest: sock.updateMediaMessage }
-    );
-  }
+  buffer = await downloadSemaphore.run(async () => {
+    try {
+      const stream = await downloadContentFromMessage(picked.node, picked.mediaType);
+      return await streamToBuffer(stream);
+    } catch {
+      const quotedKey = {
+        remoteJid: cachedRaw?.key?.remoteJid || contextInfo?.remoteJid || chatJid,
+        id: contextInfo?.stanzaId || msg.key.id,
+        participant: cachedRaw?.key?.participant || contextInfo?.participant || undefined,
+      };
+      return await downloadMediaMessage(
+        { key: quotedKey, message: { [`${picked.mediaType}Message`]: picked.node } },
+        'buffer',
+        {},
+        { logger, reuploadRequest: sock.updateMediaMessage }
+      );
+    }
+  });
 
   if (!buffer || buffer.length === 0) {
     throw new Error('Could not download the replied media.');
