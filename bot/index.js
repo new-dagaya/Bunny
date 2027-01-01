@@ -6,9 +6,11 @@ import makeWASocket, {
   downloadContentFromMessage,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  generateWAMessageFromContent,
   getAggregateVotesInPollMessage,
   getContentType,
   jidNormalizedUser,
+  prepareWAMessageMedia,
   useMultiFileAuthState,
 } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
@@ -68,7 +70,7 @@ const RESTART_POLL_OPTION = '🔄 Restart Bot Now';
 const STATUS_OPT_SEEN = '👁️ Seen (Mark as Viewed)';
 const STATUS_OPT_SEEN_LIKE = '💚 Seen with Like';
 const STATUS_OPT_DOWNLOAD = '📥 Download to Gallery';
-const STATUS_OPT_DELETE = '🗑️ Delete for Everyone';
+const STATUS_OPT_DELETE = '🗑️ Delete for Me';
 const CLEANUP_EXTS = new Set([
   '.mp4',
   '.mp3',
@@ -103,8 +105,13 @@ const MAX_EDIT_DEDUP = 500;
 const FRIEND_STATUS_TTL_MS = 24 * 60 * 60 * 1000; // 24-hour friend status cache TTL
 const MAX_STS_POLL_CACHE = 100;
 const MAX_STS_ITEM_ACTION_CACHE = 300;
+const MAX_ASTICKER_AUDIO_CACHE = 40;
+const MAX_ASTICKER_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MB max saved opus clip
+const MAX_ASTICKER_VIDEO_BYTES = 20 * 1024 * 1024; // 20 MB max input video/audio
+const MAX_ASTICKER_DURATION_SEC = 15; // 15s max audio-sticker duration
+const ASTICKER_AUDIO_TTL_MS = 30 * 60 * 1000; // 30 minutes TTL
 const STS_OPT_LIKE = '💚 Like Status';
-const STS_OPT_DELETE = '🗑️ Delete';
+const STS_OPT_DELETE = '🗑️ Delete for Me';
 const AUTO_VIEW_ONCE_ENABLED = process.env.AUTO_VIEW_ONCE !== 'false';
 const READMORE_STRING = String.fromCharCode(8206).repeat(4001);
 
@@ -115,6 +122,7 @@ const lidToPnMap = new Map(); // normalized @lid -> normalized @s.whatsapp.net
 const recentEdits = new Set(); // `${targetId}:${newText}` dedup across upsert/update
 const groupNameCache = new Map();
 const savedViewOnceIds = new Set();
+const astickerAudioCache = new Map(); // scopeKey -> { buffer, durationSec, mimetype, timestamp }
 const pollSelectionStore = new Map(); // pollMsgId -> { kind, chatJid, quotedMsg, pollMessage, options, createdAt, processed }
 const statusPollStore = new Map(); // pollMsgId -> { statusKey, forwardedMsgKey, pollMsgKey, pollMessage, logJid, mediaBuffer, mimetype, caption, mediaType, completedActions, createdAt }
 const friendStatusStore = new Map(); // senderJid -> { senderJid, senderName, senderNumber, items: [{ key, rawMsg, timestamp }] }
@@ -308,9 +316,26 @@ function getNormalizedSelfJid(sock) {
   return normalized || (rawId ? jidNormalizedUser(rawId) : '');
 }
 
+function getOwnerPersonalJid(sock = activeSocket) {
+  const rawId = sock?.user?.id || '';
+  if (rawId) {
+    // Strip multi-device ":device" suffix and normalize to @s.whatsapp.net (if LID is mapped)
+    const normalized = normalizeWhatsAppJid(rawId);
+    if (normalized.endsWith('@s.whatsapp.net')) return normalized;
+    const phoneDigits = (sock?.user?.phoneNumber || '').replace(/\D/g, '');
+    if (phoneDigits) return `${phoneDigits}@s.whatsapp.net`;
+    const clean = jidNormalizedUser(rawId);
+    if (clean.endsWith('@s.whatsapp.net')) return clean;
+  }
+  if (PAIRING_PHONE) {
+    return `${PAIRING_PHONE}@s.whatsapp.net`;
+  }
+  return rawId ? jidNormalizedUser(rawId) : '';
+}
+
 function getLogJid(sock) {
   if (CONFIGURED_LOG_JID) return CONFIGURED_LOG_JID;
-  return getNormalizedSelfJid(sock);
+  return getOwnerPersonalJid(sock);
 }
 
 function unwrapMessage(m) {
@@ -2179,6 +2204,7 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
             await sock.sendMessage(statusEntry.logJid, { text: statusEntry.caption });
           }
         } else if (vote.name === STATUS_OPT_DELETE) {
+          // Delete ONLY the saved/forwarded status copy and poll locally in the log chat (never revoke original sender's status)
           if (statusEntry.forwardedMsgKey) {
             await sock.sendMessage(statusEntry.logJid, { delete: statusEntry.forwardedMsgKey }).catch(() => {});
           }
@@ -3223,14 +3249,14 @@ async function handleViewOnceMessage(sock, msg) {
 
   if (!buffer || buffer.length === 0) return;
 
-  // Auto View-Once forward to LOG_JID (default true; deduplicated per message ID)
+  // Auto View-Once forward strictly to owner's personal WhatsApp JID (keeps it out of LOG_NUMBER status spam)
   if (!AUTO_VIEW_ONCE_ENABLED) {
     console.log(`[VO] auto-send skipped key=${msgId} reason=AUTO_VIEW_ONCE_disabled`);
     return;
   }
-  const logJid = getLogJid(sock);
+  const logJid = getOwnerPersonalJid(sock);
   if (!logJid) {
-    console.log(`[VO] auto-send skipped key=${msgId} reason=no_logJid`);
+    console.log(`[VO] auto-send skipped key=${msgId} reason=no_ownerPersonalJid`);
     return;
   }
 
@@ -3509,7 +3535,7 @@ async function handleViewOnceReaction(sock, reactions) {
 
       const chatJid = targetKey.remoteJid;
       const targetJid =
-        process.env.VO_REACT_TO_LOG === 'true' ? getLogJid(sock) || chatJid : chatJid;
+        process.env.VO_REACT_TO_LOG === 'true' ? getOwnerPersonalJid(sock) || chatJid : chatJid;
 
       let resolved = null;
       try {
@@ -3605,7 +3631,8 @@ async function recoverDeletedMessage(sock, targetKey) {
   if (!targetKey?.id || targetKey.fromMe) return;
   if (targetKey.remoteJid === 'status@broadcast') return;
 
-  const logJid = getLogJid(sock);
+  // Route Anti-Delete alerts strictly to owner's personal JID (separate from LOG_NUMBER statuses)
+  const logJid = getOwnerPersonalJid(sock);
   if (!logJid) return;
 
   const cached = messageCache.get(targetKey.id);
@@ -3746,7 +3773,8 @@ async function reportEditedMessage(
     recentEdits.delete(recentEdits.values().next().value);
   }
 
-  const logJid = getLogJid(sock);
+  // Route Anti-Edit alerts strictly to owner's personal JID (separate from LOG_NUMBER statuses)
+  const logJid = getOwnerPersonalJid(sock);
   if (!logJid) return false;
 
   const effectiveKey = targetKey || msgKey;
@@ -5271,6 +5299,413 @@ async function handleCircleStickerCommand(sock, msg) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 10c. Audio Sticker (.asticker — adapted safely for Koyeb 512 MB + Baileys v7)
+// Modes: video -> animated WebP + opus audio | audio/PTT -> save | sticker -> attach saved audio
+// ---------------------------------------------------------------------------
+function pruneAStickerAudioCache() {
+  const cutoff = Date.now() - ASTICKER_AUDIO_TTL_MS;
+  for (const [key, entry] of astickerAudioCache.entries()) {
+    if (!entry || entry.timestamp < cutoff) {
+      astickerAudioCache.delete(key);
+    }
+  }
+  while (astickerAudioCache.size > MAX_ASTICKER_AUDIO_CACHE) {
+    astickerAudioCache.delete(astickerAudioCache.keys().next().value);
+  }
+}
+
+function getAStickerScopeKeys(sock, msg) {
+  const chatJid = normalizeWhatsAppJid(msg.key?.remoteJid || '') || (msg.key?.remoteJid || '');
+  const senderJid = normalizeWhatsAppJid(resolveSenderJid(msg)) || 'unknown';
+  const keys = [`${senderJid}::${chatJid}`, `${senderJid}::*`];
+  if (isOwnerMessage(sock, msg)) {
+    const ownerJid = getNormalizedSelfJid(sock);
+    if (ownerJid && ownerJid !== senderJid) {
+      keys.push(`${ownerJid}::${chatJid}`, `${ownerJid}::*`);
+    }
+    keys.push('owner::*');
+  }
+  return [...new Set(keys)];
+}
+
+function saveAStickerAudio(sock, msg, buffer, durationSec) {
+  pruneAStickerAudioCache();
+  const entry = {
+    buffer,
+    durationSec: Math.max(1, Math.min(MAX_ASTICKER_DURATION_SEC, Math.round(durationSec || 1))),
+    mimetype: 'audio/ogg; codecs=opus',
+    timestamp: Date.now(),
+  };
+  const keys = getAStickerScopeKeys(sock, msg);
+  for (const key of keys) {
+    if (astickerAudioCache.has(key)) astickerAudioCache.delete(key);
+    astickerAudioCache.set(key, entry);
+  }
+  pruneAStickerAudioCache();
+}
+
+function getSavedAStickerAudio(sock, msg) {
+  pruneAStickerAudioCache();
+  const keys = getAStickerScopeKeys(sock, msg);
+  for (const key of keys) {
+    const entry = astickerAudioCache.get(key);
+    if (entry?.buffer?.length) return entry;
+  }
+  return null;
+}
+
+async function probeHasAudioStream(filePath) {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-select_streams',
+        'a:0',
+        '-show_entries',
+        'stream=codec_type',
+        '-of',
+        'csv=p=0',
+        filePath,
+      ],
+      { timeout: 15_000 }
+    );
+    return stdout.trim().toLowerCase().includes('audio');
+  } catch {
+    return false;
+  }
+}
+
+async function probeMediaDurationSec(filePath) {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration',
+        '-of',
+        'csv=p=0',
+        filePath,
+      ],
+      { timeout: 15_000 }
+    );
+    const val = Number.parseFloat(stdout.trim());
+    return Number.isFinite(val) && val > 0 ? val : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function convertToOpusOgg(inPath, outPath, maxSeconds = MAX_ASTICKER_DURATION_SEC) {
+  await execFileAsync(
+    'ffmpeg',
+    [
+      '-y',
+      '-i',
+      inPath,
+      '-t',
+      String(maxSeconds),
+      '-vn',
+      '-c:a',
+      'libopus',
+      '-b:a',
+      '48k',
+      '-ac',
+      '1',
+      '-ar',
+      '48000',
+      '-application',
+      'audio',
+      '-threads',
+      '1',
+      outPath,
+    ],
+    { timeout: 45_000 }
+  );
+}
+
+async function sendAudioStickerSafe(sock, chatJid, stickerBuffer, audioBuffer, durationSec, quotedMsg) {
+  const userJid = getNormalizedSelfJid(sock) || undefined;
+  const safeDuration = Math.max(1, Math.min(MAX_ASTICKER_DURATION_SEC, Math.round(durationSec || 1)));
+
+  // Primary: safe sock.relayMessage wrapper using prepareWAMessageMedia + generateWAMessageFromContent
+  // (replaces legacy message.client.queue.push; falls back cleanly if client/schema rejects it)
+  try {
+    if (typeof sock.relayMessage !== 'function' || typeof sock.waUploadToServer !== 'function') {
+      throw new Error('relayMessage/waUploadToServer unavailable');
+    }
+
+    const [stickerMedia, audioMedia] = await Promise.all([
+      prepareWAMessageMedia(
+        { sticker: stickerBuffer },
+        { upload: sock.waUploadToServer }
+      ),
+      prepareWAMessageMedia(
+        { audio: audioBuffer, mimetype: 'audio/ogg; codecs=opus', ptt: true },
+        { upload: sock.waUploadToServer }
+      ),
+    ]);
+
+    if (!stickerMedia?.stickerMessage || !audioMedia?.audioMessage) {
+      throw new Error('Failed to prepare sticker/audio media payloads');
+    }
+
+    const quotedContextInfo = quotedMsg?.key?.id
+      ? {
+          stanzaId: quotedMsg.key.id,
+          participant: quotedMsg.key.participant || quotedMsg.key.remoteJid,
+          quotedMessage: quotedMsg.message,
+        }
+      : undefined;
+
+    const stickerWaMsg = generateWAMessageFromContent(
+      chatJid,
+      {
+        stickerMessage: {
+          ...stickerMedia.stickerMessage,
+          isAnimated: true,
+          stickerSentTs: Date.now(),
+          ...(quotedContextInfo ? { contextInfo: quotedContextInfo } : {}),
+        },
+      },
+      { userJid }
+    );
+    await sock.relayMessage(chatJid, stickerWaMsg.message, { messageId: stickerWaMsg.key.id });
+
+    const audioWaMsg = generateWAMessageFromContent(
+      chatJid,
+      {
+        audioMessage: {
+          ...audioMedia.audioMessage,
+          ptt: true,
+          mimetype: 'audio/ogg; codecs=opus',
+          seconds: safeDuration,
+          contextInfo: {
+            stanzaId: stickerWaMsg.key.id,
+            participant: userJid || stickerWaMsg.key.remoteJid,
+            quotedMessage: stickerWaMsg.message,
+          },
+        },
+      },
+      { userJid }
+    );
+    await sock.relayMessage(chatJid, audioWaMsg.message, { messageId: audioWaMsg.key.id });
+    return;
+  } catch (relayErr) {
+    console.warn(
+      '[asticker] relayMessage wrapper failed, falling back to normal sticker + audio note:',
+      relayErr?.message || relayErr
+    );
+  }
+
+  // Fallback: standard animated sticker + quoted PTT audio note via sock.sendMessage
+  const sentSticker = await sock.sendMessage(
+    chatJid,
+    { sticker: stickerBuffer },
+    quotedMsg ? { quoted: quotedMsg } : undefined
+  );
+  await sock.sendMessage(
+    chatJid,
+    {
+      audio: audioBuffer,
+      mimetype: 'audio/ogg; codecs=opus',
+      ptt: true,
+      seconds: safeDuration,
+    },
+    sentSticker ? { quoted: sentSticker } : undefined
+  );
+}
+
+async function handleAudioStickerCommand(sock, msg, rawArgs) {
+  const chatJid = msg.key.remoteJid;
+  const subArg = (rawArgs || '').trim().toLowerCase();
+
+  if (subArg === 'clear' || subArg === 'reset') {
+    const keys = getAStickerScopeKeys(sock, msg);
+    for (const key of keys) astickerAudioCache.delete(key);
+    await sock.sendMessage(
+      chatJid,
+      { text: '🧹 Cleared your saved `.asticker` audio clip.' },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  const contextInfo = extractContextInfo(msg.message);
+  const quotedUnwrapped = unwrapMessage(contextInfo?.quotedMessage);
+  const cachedRaw = contextInfo?.stanzaId ? messageCache.get(contextInfo.stanzaId)?.rawMsg : null;
+  const cachedInner = cachedRaw?.message ? unwrapMessage(cachedRaw.message) : null;
+  const targetObj = quotedUnwrapped || cachedInner;
+
+  const isVideo = Boolean(targetObj?.videoMessage || cachedInner?.videoMessage);
+  const isAudio = Boolean(targetObj?.audioMessage || cachedInner?.audioMessage);
+  const isSticker = Boolean(targetObj?.stickerMessage || cachedInner?.stickerMessage);
+
+  if (!isVideo && !isAudio && !isSticker) {
+    await sock.sendMessage(
+      chatJid,
+      {
+        text: [
+          `*${COMMAND_PREFIX}asticker Usage:*`,
+          `1. Reply to a *video* (≤15s with audio) → animated sticker + audio`,
+          `2. Reply to an *audio / voice note* → save sound to cache`,
+          `3. Reply to a *sticker* → send sticker with your saved sound`,
+          `• ${COMMAND_PREFIX}asticker clear → remove saved sound`,
+        ].join('\n'),
+      },
+      { quoted: msg }
+    );
+    return;
+  }
+
+  await sock.sendMessage(chatJid, { react: { text: '⏳', key: msg.key } }).catch(() => {});
+  let tempDir = null;
+
+  try {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'bunny-asticker-'));
+
+    // Mode 1: Video -> animated WebP sticker + 48k mono libopus audio (max 15s)
+    if (isVideo) {
+      const media = await resolveQuotedToolMedia(sock, msg, ['video']);
+      if (!media) throw new Error('Could not download replied video.');
+      if (media.buffer.length > MAX_ASTICKER_VIDEO_BYTES) {
+        throw new Error(`Video exceeds ${(MAX_ASTICKER_VIDEO_BYTES / 1024 / 1024).toFixed(0)} MB Koyeb limit.`);
+      }
+
+      const inPath = path.join(tempDir, 'input.mp4');
+      const webpOutPath = path.join(tempDir, 'output.webp');
+      const audioOutPath = path.join(tempDir, 'output.ogg');
+      await fs.writeFile(inPath, media.buffer);
+
+      const hasAudio = await probeHasAudioStream(inPath);
+      if (!hasAudio) {
+        throw new Error('This video has no audio track. Reply to a video with sound, or save an audio first.');
+      }
+
+      const rawDur = await probeMediaDurationSec(inPath);
+      const durationSec = Math.min(
+        MAX_ASTICKER_DURATION_SEC,
+        rawDur > 0 ? rawDur : Number(media.node?.seconds) || MAX_ASTICKER_DURATION_SEC
+      );
+
+      const vf =
+        'fps=12,scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000';
+      await Promise.all([
+        execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            inPath,
+            '-t',
+            String(MAX_ASTICKER_DURATION_SEC),
+            '-vf',
+            vf,
+            '-vcodec',
+            'libwebp',
+            '-loop',
+            '0',
+            '-preset',
+            'default',
+            '-an',
+            '-vsync',
+            '0',
+            '-q:v',
+            '50',
+            '-threads',
+            '1',
+            webpOutPath,
+          ],
+          { timeout: 60_000 }
+        ),
+        convertToOpusOgg(inPath, audioOutPath, MAX_ASTICKER_DURATION_SEC),
+      ]);
+
+      const [rawWebp, audioBuf] = await Promise.all([
+        fs.readFile(webpOutPath),
+        fs.readFile(audioOutPath),
+      ]);
+      const stickerBuf = await applyStickerExif(rawWebp, 'Bunny Bot', 'Bunny WA Bot');
+      await sendAudioStickerSafe(sock, chatJid, stickerBuf, audioBuf, durationSec, msg);
+      await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+      return;
+    }
+
+    // Mode 2: Audio / PTT -> convert to libopus 48k mono ogg & save to bounded owner/chat-scoped cache
+    if (isAudio) {
+      const media = await resolveQuotedToolMedia(sock, msg, ['audio']);
+      if (!media) throw new Error('Could not download replied audio.');
+      if (media.buffer.length > MAX_ASTICKER_VIDEO_BYTES) {
+        throw new Error(`Audio exceeds ${(MAX_ASTICKER_VIDEO_BYTES / 1024 / 1024).toFixed(0)} MB Koyeb limit.`);
+      }
+
+      const inPath = path.join(tempDir, 'input.audio');
+      const audioOutPath = path.join(tempDir, 'saved.ogg');
+      await fs.writeFile(inPath, media.buffer);
+
+      await convertToOpusOgg(inPath, audioOutPath, MAX_ASTICKER_DURATION_SEC);
+      const audioBuf = await fs.readFile(audioOutPath);
+      if (!audioBuf.length) throw new Error('Converted audio clip is empty.');
+      if (audioBuf.length > MAX_ASTICKER_AUDIO_BYTES) {
+        throw new Error(`Converted audio exceeds ${(MAX_ASTICKER_AUDIO_BYTES / 1024 / 1024).toFixed(0)} MB limit.`);
+      }
+
+      const probedDur = await probeMediaDurationSec(audioOutPath);
+      const durationSec = Math.max(
+        1,
+        Math.min(MAX_ASTICKER_DURATION_SEC, Math.round(probedDur || Number(media.node?.seconds) || 1))
+      );
+
+      saveAStickerAudio(sock, msg, audioBuf, durationSec);
+      await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+      await sock.sendMessage(
+        chatJid,
+        {
+          text: `🔊 Saved audio clip (${durationSec}s, Opus 48k mono) for 30 min.\nReply to any sticker with *${COMMAND_PREFIX}asticker* to attach it.`,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    // Mode 3: Sticker -> attach saved owner/chat-scoped audio
+    const saved = getSavedAStickerAudio(sock, msg);
+    if (!saved) {
+      await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+      await sock.sendMessage(
+        chatJid,
+        {
+          text: `No saved audio found for you/this chat. First reply to an audio or voice note with *${COMMAND_PREFIX}asticker*, then reply to a sticker.`,
+        },
+        { quoted: msg }
+      );
+      return;
+    }
+
+    const media = await resolveQuotedToolMedia(sock, msg, ['sticker']);
+    if (!media) throw new Error('Could not download replied sticker.');
+
+    await sendAudioStickerSafe(sock, chatJid, media.buffer, saved.buffer, saved.durationSec, msg);
+    await sock.sendMessage(chatJid, { react: { text: '✅', key: msg.key } }).catch(() => {});
+  } catch (err) {
+    console.error('[asticker] Failed:', err?.message || err);
+    await sock.sendMessage(chatJid, { react: { text: '❌', key: msg.key } }).catch(() => {});
+    await sock
+      .sendMessage(
+        chatJid,
+        { text: `Audio sticker failed: ${err?.message || 'Error'}` },
+        { quoted: msg }
+      )
+      .catch(() => {});
+  } finally {
+    if (tempDir) await fs.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function handleReadmoreCommand(sock, msg, rawArgs) {
   const chatJid = msg.key.remoteJid;
   const input = (rawArgs || '').trim();
@@ -5956,6 +6391,7 @@ async function handleMenuCommand(sock, msg) {
     ``,
     `2. 🎨 *STICKER & MEDIA*`,
     `   • ${p}sticker / ${p}s (reply img/vid)`,
+    `   • ${p}asticker (vid / audio / sticker)`,
     `   • ${p}cc / ${p}circle (circle sticker)`,
     `   • ${p}take <packname> (reply sticker)`,
     `   • ${p}toimg (reply sticker)`,
@@ -5968,10 +6404,10 @@ async function handleMenuCommand(sock, msg) {
     `3. 👁️ *PRIVACY & ANTI-SPY*`,
     `   • ${p}vv (reply View-Once)`,
     `   • 🫣 React Unlock (owner reacts to View-Once)`,
-    `   • Auto View-Once → LOG_NUMBER (${AUTO_VIEW_ONCE_ENABLED ? 'ON' : 'OFF'})`,
-    `   • Anti-Delete → LOG_NUMBER (ON)`,
-    `   • Anti-Edit → LOG_NUMBER (ON)`,
-    `   • ${p}save (reply Status)`,
+    `   • Auto View-Once → Owner (${AUTO_VIEW_ONCE_ENABLED ? 'ON' : 'OFF'})`,
+    `   • Anti-Delete → Owner (ON)`,
+    `   • Anti-Edit → Owner (ON)`,
+    `   • ${p}save (reply Status → LOG_NUMBER)`,
     `   • ${p}sts (friends status viewer)`,
     ``,
     `4. 🛠️ *UTILITIES & PROFILE*`,
@@ -6383,6 +6819,11 @@ async function startBot() {
           case 'cc':
           case 'circle':
             await handleCircleStickerCommand(sock, msg);
+            break;
+          case 'asticker':
+          case 'astick':
+          case 'audiosticker':
+            await handleAudioStickerCommand(sock, msg, args);
             break;
           case 'take':
             await handleTakeStickerCommand(sock, msg, args);
