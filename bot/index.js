@@ -50,6 +50,7 @@ const GITHUB_UPDATE_ZIP_URL =
   'https://github.com/new-dagaya/Bunny/archive/refs/heads/main.zip';
 const LAST_COMMIT_FILE = path.resolve('last_commit.txt');
 const RESTART_PENDING_FILE = path.resolve('restart_pending.json');
+const RESTART_PENDING_MAX_AGE_MS = 10 * 60 * 1000; // 10 minutes recency guard for restart_pending.json
 const ANTILINK_FILE = path.resolve('antilink_groups.json');
 const TIKTOK_API_URL = process.env.TIKTOK_API_URL || 'https://www.tikwm.com/api/';
 const MOBILE_USER_AGENT =
@@ -215,6 +216,8 @@ let hasSentStartupNotification = false;
 let lastResourceAlertAt = 0;
 let reconnectAttempts = 0;
 let reconnectTimer = null;
+let cleanupTimer = null;
+let resourceCheckTimer = null;
 let isShuttingDown = false;
 let isUpdating = false;
 
@@ -403,9 +406,10 @@ async function cleanupTmpMedia() {
   }
 }
 
-setInterval(() => {
+cleanupTimer = setInterval(() => {
   cleanupTmpMedia().catch((err) => console.error('[cleanup] Error:', err?.message || err));
-}, CLEANUP_INTERVAL_MS).unref();
+}, CLEANUP_INTERVAL_MS);
+if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref();
 
 // ---------------------------------------------------------------------------
 // General Message, JID & Formatting Helpers
@@ -1071,9 +1075,10 @@ async function checkResourceUsageAndAlert() {
   }
 }
 
-setInterval(() => {
+resourceCheckTimer = setInterval(() => {
   checkResourceUsageAndAlert().catch((err) => console.error('[monitor] Error:', err?.message || err));
-}, RESOURCE_CHECK_INTERVAL_MS).unref();
+}, RESOURCE_CHECK_INTERVAL_MS);
+if (typeof resourceCheckTimer.unref === 'function') resourceCheckTimer.unref();
 
 async function handleSysCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
@@ -6556,6 +6561,86 @@ async function handleGroupParticipantAction(sock, msg, rawArgs, action) {
   }
 }
 
+function clearAllTimers() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (selfPingTimer) {
+    clearInterval(selfPingTimer);
+    selfPingTimer = null;
+  }
+  if (cleanupTimer) {
+    clearInterval(cleanupTimer);
+    cleanupTimer = null;
+  }
+  if (resourceCheckTimer) {
+    clearInterval(resourceCheckTimer);
+    resourceCheckTimer = null;
+  }
+}
+
+async function flushAllBotTempFiles() {
+  await fs.rm(STATUS_CACHE_DIR, { recursive: true, force: true }).catch(() => {});
+  await fs.rm(VO_CACHE_DIR, { recursive: true, force: true }).catch(() => {});
+  const tmpRoots = Array.from(new Set([os.tmpdir(), '/tmp']));
+  for (const rootDir of tmpRoots) {
+    let entries;
+    try {
+      entries = await fs.readdir(rootDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.name.startsWith('bunny-') && !entry.name.startsWith('vo_')) continue;
+      const fullPath = path.join(rootDir, entry.name);
+      await fs.rm(fullPath, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+async function handleRestartCommand(sock, msg) {
+  if (!isOwnerMessage(sock, msg)) return; // Silently ignore non-owners
+  if (isShuttingDown || isUpdating) return;
+
+  const chatJid = msg.key.remoteJid;
+  isShuttingDown = true;
+
+  await sock
+    .sendMessage(chatJid, { text: '🔄 Restarting Bunny WA Bot...' }, { quoted: msg })
+    .catch((err) => console.error('[restart] Failed to send reply:', err?.message || err));
+
+  clearAllTimers();
+  await flushAllBotTempFiles();
+
+  try {
+    await fs.writeFile(
+      RESTART_PENDING_FILE,
+      JSON.stringify({
+        type: 'manual_restart',
+        requesterJid: chatJid,
+        ownerJid: getOwnerPersonalJid(sock),
+        logJid: getLogJid(sock),
+        timestamp: Date.now(),
+      }),
+      'utf8'
+    );
+  } catch (err) {
+    console.error('[restart] Failed to write restart_pending.json:', err?.message || err);
+  }
+
+  console.log(`[restart] Manual restart requested by ${chatJid}. Exiting cleanly for container restart...`);
+  setTimeout(() => {
+    try {
+      activeSocket?.end?.(undefined);
+    } catch {
+      // Ignore close errors
+    }
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  }, 500);
+}
+
 async function handleMenuCommand(sock, msg) {
   const chatJid = msg.key.remoteJid;
   const slTime = formatColomboTimestamp(new Date());
@@ -6633,6 +6718,7 @@ async function handleMenuCommand(sock, msg) {
     `   • ${p}ping`,
     `   • ${p}menu / ${p}sm`,
     `   • ${p}update (owner)`,
+    `   • ${p}restart (owner)`,
     `   • ${p}session (owner)`,
   ].join('\n');
 
@@ -6743,20 +6829,35 @@ async function startBot() {
           .catch((err) => console.error('[wa] Startup notification failed:', err?.message || err));
       }
 
-      // Check post-update restart confirmation (routed to LOG_JID)
+      // Check post-restart / post-update confirmation (delete immediately so it never loops)
       if (existsSync(RESTART_PENDING_FILE)) {
         try {
           const raw = await fs.readFile(RESTART_PENDING_FILE, 'utf8');
           const pending = JSON.parse(raw);
           await fs.rm(RESTART_PENDING_FILE, { force: true });
-          const notifyTarget = logJid || pending?.logJid;
-          if (notifyTarget) {
-            await sock.sendMessage(notifyTarget, {
-              text: '✅ *Bot Restarted Successfully!* Update is now live.',
-            });
+          const hasTimestamp = pending?.timestamp !== undefined && pending?.timestamp !== null;
+          const ageMs = hasTimestamp ? Date.now() - Number(pending.timestamp) : 0;
+          const isRecent =
+            !hasTimestamp || (Number.isFinite(ageMs) && ageMs >= 0 && ageMs <= RESTART_PENDING_MAX_AGE_MS);
+          if (isRecent) {
+            if (pending?.type === 'manual_restart') {
+              const notifyTarget = pending?.requesterJid || pending?.ownerJid || pending?.logJid || logJid;
+              if (notifyTarget) {
+                await sock.sendMessage(notifyTarget, {
+                  text: `✅ *Bunny WA Bot Restarted Successfully!*\nTime: ${formatColomboTimestamp(new Date())}`,
+                });
+              }
+            } else {
+              const notifyTarget = logJid || pending?.logJid;
+              if (notifyTarget) {
+                await sock.sendMessage(notifyTarget, {
+                  text: '✅ *Bot Restarted Successfully!* Update is now live.',
+                });
+              }
+            }
           }
         } catch (err) {
-          console.error('[update] restart_pending.json error:', err?.message || err);
+          console.error('[restart] restart_pending.json error:', err?.message || err);
           await fs.rm(RESTART_PENDING_FILE, { force: true }).catch(() => {});
         }
       }
@@ -6956,6 +7057,9 @@ async function startBot() {
           case 'update':
             await handleUpdateCommand(sock, msg);
             break;
+          case 'restart':
+            await handleRestartCommand(sock, msg);
+            break;
           case 'session':
             await handleSessionCommand(sock, msg);
             break;
@@ -7107,14 +7211,7 @@ function shutdown(signal) {
   if (isShuttingDown) return;
   isShuttingDown = true;
   console.log(`[process] Received ${signal}, shutting down cleanly...`);
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  if (selfPingTimer) {
-    clearInterval(selfPingTimer);
-    selfPingTimer = null;
-  }
+  clearAllTimers();
   try {
     activeSocket?.end?.(undefined);
   } catch {
