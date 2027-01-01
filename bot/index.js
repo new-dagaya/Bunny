@@ -72,10 +72,6 @@ const RESOURCE_CHECK_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
 const ALERT_COOLDOWN_MS = 60 * 60 * 1000; // 1 hour
 const HIGH_USAGE_THRESHOLD_PCT = 85;
 const RESTART_POLL_OPTION = '🔄 Restart Bot Now';
-const STATUS_OPT_SEEN = '👁️ Seen (Mark as Viewed)';
-const STATUS_OPT_SEEN_LIKE = '💚 Seen with Like';
-const STATUS_OPT_DOWNLOAD = '📥 Download to Gallery';
-const STATUS_OPT_DELETE = '🗑️ Delete for Me';
 const CLEANUP_EXTS = new Set([
   '.mp4',
   '.mp3',
@@ -190,7 +186,6 @@ const MAX_ASTICKER_VIDEO_BYTES = 20 * 1024 * 1024; // 20 MB max input video/audi
 const MAX_ASTICKER_DURATION_SEC = 15; // 15s max audio-sticker duration
 const ASTICKER_AUDIO_TTL_MS = 30 * 60 * 1000; // 30 minutes TTL
 const STS_OPT_LIKE = '💚 Like Status';
-const STS_OPT_DELETE = '🗑️ Delete for Me';
 const AUTO_VIEW_ONCE_ENABLED = process.env.AUTO_VIEW_ONCE !== 'false';
 const READMORE_STRING = String.fromCharCode(8206).repeat(4001);
 
@@ -2289,93 +2284,9 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
     return;
   }
 
-  // 2. Interactive Multi-Action Poll for Auto-Saved Statuses (4 silent options)
-  const statusEntry = statusPollStore.get(key?.id);
-  if (statusEntry) {
-    try {
-      const aggregated = getAggregateVotesInPollMessage({
-        message: statusEntry.pollMessage,
-        pollUpdates,
-      });
-
-      for (const vote of aggregated) {
-        if (!Array.isArray(vote.voters) || vote.voters.length === 0) continue;
-        if (statusEntry.completedActions.has(vote.name)) continue;
-        statusEntry.completedActions.add(vote.name);
-
-        if (vote.name === STATUS_OPT_SEEN) {
-          await sock.readMessages([statusEntry.statusKey]);
-        } else if (vote.name === STATUS_OPT_SEEN_LIKE) {
-          await sock.readMessages([statusEntry.statusKey]);
-          const rawSender =
-            statusEntry.statusSenderJid ||
-            statusEntry.statusKey?.participantAlt ||
-            statusEntry.statusKey?.participant ||
-            '';
-          const statusSenderJid = rawSender ? jidNormalizedUser(rawSender) : '';
-          const myJid = sock.user?.id ? jidNormalizedUser(sock.user.id) : '';
-          const statusJidList = [...new Set([statusSenderJid, myJid].filter(Boolean))];
-          await sock.sendMessage(
-            'status@broadcast',
-            { react: { text: '💚', key: statusEntry.statusKey } },
-            { statusJidList }
-          );
-        } else if (vote.name === STATUS_OPT_DOWNLOAD) {
-          let payload = null;
-          if (statusEntry.mediaPath && existsSync(statusEntry.mediaPath)) {
-            payload = { url: statusEntry.mediaPath };
-          } else if (statusEntry.mediaType === 'image' || statusEntry.mediaType === 'video') {
-            // Re-download on demand if temp file was pruned (avoids pinning buffers in RAM)
-            const redl = await downloadSemaphore
-              .run(() =>
-                downloadMediaMessage(
-                  { key: statusEntry.statusKey, message: statusEntry.statusMessageRef },
-                  'buffer',
-                  {},
-                  { logger, reuploadRequest: sock.updateMediaMessage }
-                )
-              )
-              .catch(() => null);
-            if (redl?.length) payload = redl;
-          }
-
-          if (statusEntry.mediaType === 'image' && payload) {
-            await sock.sendMessage(statusEntry.logJid, {
-              image: payload,
-              mimetype: statusEntry.mimetype || 'image/jpeg',
-              fileName: `status-${Date.now()}.jpg`,
-              viewOnce: false,
-              caption: statusEntry.caption || undefined,
-            });
-          } else if (statusEntry.mediaType === 'video' && payload) {
-            await sock.sendMessage(statusEntry.logJid, {
-              video: payload,
-              mimetype: statusEntry.mimetype || 'video/mp4',
-              fileName: `status-${Date.now()}.mp4`,
-              viewOnce: false,
-              caption: statusEntry.caption || undefined,
-            });
-          } else if (statusEntry.caption) {
-            await sock.sendMessage(statusEntry.logJid, { text: statusEntry.caption });
-          }
-        } else if (vote.name === STATUS_OPT_DELETE) {
-          // Delete ONLY the saved/forwarded status copy and poll locally in the log chat (never revoke original sender's status)
-          if (statusEntry.forwardedMsgKey) {
-            await sock.sendMessage(statusEntry.logJid, { delete: statusEntry.forwardedMsgKey }).catch(() => {});
-          }
-          if (statusEntry.pollMsgKey) {
-            await sock.sendMessage(statusEntry.logJid, { delete: statusEntry.pollMsgKey }).catch(() => {});
-          }
-          if (statusEntry.mediaPath) {
-            await fs.unlink(statusEntry.mediaPath).catch(() => {});
-          }
-          statusPollStore.delete(key.id);
-          break;
-        }
-      }
-    } catch (err) {
-      console.error('[status-poll] Action error:', err?.message || err);
-    }
+  // 2. Status Control Poll disabled — harmless no-op for any old/lingering votes
+  if (statusPollStore.has(key?.id)) {
+    statusPollStore.delete(key.id);
     return;
   }
 
@@ -2483,8 +2394,8 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
             const miniPollSent = await sock.sendMessage(target.chatJid, {
               poll: {
                 name: `${friend.senderName} [${idx + 1}/${total}]`,
-                values: [STS_OPT_LIKE, STS_OPT_DELETE],
-                selectableCount: 2,
+                values: [STS_OPT_LIKE],
+                selectableCount: 1,
               },
             });
 
@@ -2537,18 +2448,6 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
             { react: { text: '💚', key: stsActionEntry.statusKey } },
             { statusJidList }
           );
-        } else if (vote.name === STS_OPT_DELETE) {
-          if (stsActionEntry.headerMsgKey) {
-            await sock.sendMessage(stsActionEntry.chatJid, { delete: stsActionEntry.headerMsgKey }).catch(() => {});
-          }
-          if (stsActionEntry.statusMsgKey) {
-            await sock.sendMessage(stsActionEntry.chatJid, { delete: stsActionEntry.statusMsgKey }).catch(() => {});
-          }
-          if (stsActionEntry.pollMsgKey) {
-            await sock.sendMessage(stsActionEntry.chatJid, { delete: stsActionEntry.pollMsgKey }).catch(() => {});
-          }
-          stsItemActionStore.delete(key.id);
-          break;
         }
       }
     } catch (err) {
@@ -2756,19 +2655,17 @@ async function handleStatusBroadcast(sock, msg) {
     '*Saved Status Update*',
     `From: ${senderName}`,
     `Number: ${senderNumber}`,
+    `Time: ${formatColomboTimestamp(new Date())}`,
   ];
   if (originalCaption) captionLines.push('', originalCaption);
   const fullCaption = captionLines.join('\n');
 
   try {
-    let buffer = null;
-    let mimetype = '';
     let mediaType = 'text';
-    let forwardedMsg = null;
 
     if (isImage || isVideo) {
       assertMediaWithinLimit(mediaContent, isImage ? 'image' : 'video');
-      buffer = await downloadSemaphore.run(() =>
+      const buffer = await downloadSemaphore.run(() =>
         downloadMediaMessage(
           msg,
           'buffer',
@@ -2779,9 +2676,9 @@ async function handleStatusBroadcast(sock, msg) {
       if (!buffer || buffer.length === 0) return;
 
       mediaType = isImage ? 'image' : 'video';
-      mimetype = mediaContent?.mimetype || (isImage ? 'image/jpeg' : 'video/mp4');
+      const mimetype = mediaContent?.mimetype || (isImage ? 'image/jpeg' : 'video/mp4');
 
-      forwardedMsg = await sock.sendMessage(
+      await sock.sendMessage(
         logJid,
         isImage
           ? { image: buffer, caption: fullCaption, mimetype }
@@ -2789,60 +2686,10 @@ async function handleStatusBroadcast(sock, msg) {
         { quoted: msg }
       );
     } else {
-      forwardedMsg = await sock.sendMessage(logJid, { text: fullCaption }, { quoted: msg });
+      await sock.sendMessage(logJid, { text: fullCaption }, { quoted: msg });
     }
 
-    // Do NOT mark as read automatically; send interactive 4-option Poll (silent actions)
-    const pollSent = await sock.sendMessage(logJid, {
-      poll: {
-        name: `Status from ${senderName}`,
-        values: [STATUS_OPT_SEEN, STATUS_OPT_SEEN_LIKE, STATUS_OPT_DOWNLOAD, STATUS_OPT_DELETE],
-        selectableCount: 4,
-      },
-    });
-
-    if (pollSent?.key?.id) {
-      // Save status media to bounded /tmp/bunny_status disk cache instead of pinning Buffers in RAM
-      let mediaPath = '';
-      if (buffer && buffer.length > 0 && (isImage || isVideo)) {
-        try {
-          await fs.mkdir(STATUS_CACHE_DIR, { recursive: true });
-          const safePollId = sanitizeVoId(pollSent.key.id);
-          if (safePollId) {
-            mediaPath = path.join(STATUS_CACHE_DIR, `${safePollId}.${isImage ? 'jpg' : 'mp4'}`);
-            await fs.writeFile(mediaPath, buffer);
-          }
-        } catch (diskErr) {
-          console.warn('[status] Temp media write failed:', diskErr?.message || diskErr);
-          mediaPath = '';
-        }
-      }
-
-      while (statusPollStore.size >= MAX_STATUS_POLL_CACHE) {
-        const oldestKey = statusPollStore.keys().next().value;
-        const oldest = statusPollStore.get(oldestKey);
-        statusPollStore.delete(oldestKey);
-        if (oldest?.mediaPath) fs.unlink(oldest.mediaPath).catch(() => {});
-      }
-      statusPollStore.set(pollSent.key.id, {
-        statusKey: msg.key,
-        statusSenderJid: senderJid,
-        statusMessageRef: content,
-        forwardedMsgKey: forwardedMsg?.key || null,
-        pollMsgKey: pollSent.key,
-        pollMessage: pollSent.message,
-        logJid,
-        mediaPath,
-        mimetype,
-        caption: originalCaption || '',
-        mediaType,
-        completedActions: new Set(),
-        createdAt: Date.now(),
-      });
-      await pruneStatusCacheDir().catch(() => {});
-    }
-
-    console.log(`[status] Saved ${mediaType} status from ${senderName} (${senderNumber}) with action poll.`);
+    console.log(`[status] Saved ${mediaType} status from ${senderName} (${senderNumber}).`);
   } catch (err) {
     console.error(`[status] Failed from ${senderNumber}:`, err?.message || err);
   }
