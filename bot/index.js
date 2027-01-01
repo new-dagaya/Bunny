@@ -75,7 +75,7 @@ const RESTART_POLL_OPTION = '🔄 Restart Bot Now';
 const STATUS_OPT_SEEN = '👁️ Seen (Mark as Viewed)';
 const STATUS_OPT_SEEN_LIKE = '💚 Seen with Like';
 const STATUS_OPT_DOWNLOAD = '📥 Download to Gallery';
-const STATUS_OPT_DELETE = '🗑️ Delete / Revoke';
+const STATUS_OPT_DELETE = '🗑️ Delete for Me';
 const CLEANUP_EXTS = new Set([
   '.mp4',
   '.mp3',
@@ -189,10 +189,8 @@ const MAX_ASTICKER_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MB max saved opus clip
 const MAX_ASTICKER_VIDEO_BYTES = 20 * 1024 * 1024; // 20 MB max input video/audio
 const MAX_ASTICKER_DURATION_SEC = 15; // 15s max audio-sticker duration
 const ASTICKER_AUDIO_TTL_MS = 30 * 60 * 1000; // 30 minutes TTL
-const STATUS_DELETE_GUARD_TTL_MS = 60 * 60 * 1000; // 1 hour TTL for processedStatusDeletes
-const MAX_PROCESSED_STATUS_DELETES = 300;
 const STS_OPT_LIKE = '💚 Like Status';
-const STS_OPT_DELETE = '🗑️ Delete / Revoke';
+const STS_OPT_DELETE = '🗑️ Delete for Me';
 const AUTO_VIEW_ONCE_ENABLED = process.env.AUTO_VIEW_ONCE !== 'false';
 const READMORE_STRING = String.fromCharCode(8206).repeat(4001);
 
@@ -205,8 +203,7 @@ const groupNameCache = new Map();
 const savedViewOnceIds = new Set();
 const astickerAudioCache = new Map(); // scopeKey -> { buffer, durationSec, mimetype, timestamp }
 const pollSelectionStore = new Map(); // pollMsgId -> { kind, chatJid, quotedMsg, pollMessage, options, createdAt, processed }
-const statusPollStore = new Map(); // pollMsgId -> { statusKey, forwardedMsgKey, pollMsgKey, pollMessage, logJid, mediaPath, mimetype, caption, mediaType, completedActions, createdAt }
-const processedStatusDeletes = new Map(); // guardKey -> timestamp (prevents duplicate delete/revoke bursts)
+const statusPollStore = new Map(); // pollMsgId -> { statusKey, forwardedMsgKey, pollMsgKey, pollMessage, logJid, mediaBuffer, mimetype, caption, mediaType, completedActions, createdAt }
 const friendStatusStore = new Map(); // senderJid -> { senderJid, senderName, senderNumber, items: [{ key, rawMsg, timestamp }] }
 const stsPollStore = new Map(); // pollMsgId -> { chatJid, pollMessage, optionMap, completedOptions, createdAt }
 const stsItemActionStore = new Map(); // miniPollMsgId -> { statusKey, statusSenderJid, statusMsgKey, headerMsgKey, pollMsgKey, pollMessage, chatJid, completedActions, createdAt }
@@ -394,37 +391,12 @@ async function pruneStatusCacheDir(olderThanMs = 0) {
   return deleted;
 }
 
-function pruneProcessedStatusDeletes() {
-  const cutoff = Date.now() - STATUS_DELETE_GUARD_TTL_MS;
-  for (const [k, ts] of processedStatusDeletes.entries()) {
-    if (!ts || ts < cutoff) {
-      processedStatusDeletes.delete(k);
-    }
-  }
-  while (processedStatusDeletes.size > MAX_PROCESSED_STATUS_DELETES) {
-    processedStatusDeletes.delete(processedStatusDeletes.keys().next().value);
-  }
-}
-
-function claimStatusDeleteGuard(...keys) {
-  pruneProcessedStatusDeletes();
-  const validKeys = keys.filter(Boolean);
-  if (validKeys.length === 0) return false;
-  if (validKeys.some((k) => processedStatusDeletes.has(k))) return false;
-  const now = Date.now();
-  for (const k of validKeys) {
-    processedStatusDeletes.set(k, now);
-  }
-  return true;
-}
-
 async function cleanupTmpMedia() {
   const cutoffMs = Date.now() - TEMP_MAX_AGE_MS;
   const removed = await cleanupDirectory('/tmp', cutoffMs, true);
   const voRemoved = await pruneVoCacheDir(Date.now() - 24 * 60 * 60 * 1000);
   const statusRemoved = await pruneStatusCacheDir(Date.now() - 6 * 60 * 60 * 1000);
   pruneMessageCache();
-  pruneProcessedStatusDeletes();
   pruneFriendStatuses();
   if (typeof pruneAStickerAudioCache === 'function') pruneAStickerAudioCache();
   if (removed > 0 || voRemoved > 0 || statusRemoved > 0) {
@@ -2387,20 +2359,17 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
             await sock.sendMessage(statusEntry.logJid, { text: statusEntry.caption });
           }
         } else if (vote.name === STATUS_OPT_DELETE) {
-          // Guard synchronously before any await so concurrent/repeated poll updates cannot trigger duplicate revokes.
-          // Note: Baileys `{ delete: key }` sends a WhatsApp revoke protocol message (not a silent local-only delete).
-          const targetKey = statusEntry.forwardedMsgKey || null;
-          const allowed = claimStatusDeleteGuard(
-            `status-poll:${key.id}`,
-            targetKey?.id ? `status-msg:${targetKey.id}` : ''
-          );
-          statusPollStore.delete(key.id);
-          if (allowed && targetKey) {
-            await sock.sendMessage(statusEntry.logJid, { delete: targetKey }).catch(() => {});
+          // Delete ONLY the saved/forwarded status copy and poll locally in the log chat (never revoke original sender's status)
+          if (statusEntry.forwardedMsgKey) {
+            await sock.sendMessage(statusEntry.logJid, { delete: statusEntry.forwardedMsgKey }).catch(() => {});
+          }
+          if (statusEntry.pollMsgKey) {
+            await sock.sendMessage(statusEntry.logJid, { delete: statusEntry.pollMsgKey }).catch(() => {});
           }
           if (statusEntry.mediaPath) {
             await fs.unlink(statusEntry.mediaPath).catch(() => {});
           }
+          statusPollStore.delete(key.id);
           break;
         }
       }
@@ -2569,16 +2538,16 @@ async function handlePollVoteUpdate(sock, key, pollUpdates) {
             { statusJidList }
           );
         } else if (vote.name === STS_OPT_DELETE) {
-          // Guard synchronously before any await and revoke ONLY the target status message key (never the header/poll or sender's status).
-          const targetKey = stsActionEntry.statusMsgKey || null;
-          const allowed = claimStatusDeleteGuard(
-            `sts-poll:${key.id}`,
-            targetKey?.id ? `sts-msg:${targetKey.id}` : ''
-          );
-          stsItemActionStore.delete(key.id);
-          if (allowed && targetKey) {
-            await sock.sendMessage(stsActionEntry.chatJid, { delete: targetKey }).catch(() => {});
+          if (stsActionEntry.headerMsgKey) {
+            await sock.sendMessage(stsActionEntry.chatJid, { delete: stsActionEntry.headerMsgKey }).catch(() => {});
           }
+          if (stsActionEntry.statusMsgKey) {
+            await sock.sendMessage(stsActionEntry.chatJid, { delete: stsActionEntry.statusMsgKey }).catch(() => {});
+          }
+          if (stsActionEntry.pollMsgKey) {
+            await sock.sendMessage(stsActionEntry.chatJid, { delete: stsActionEntry.pollMsgKey }).catch(() => {});
+          }
+          stsItemActionStore.delete(key.id);
           break;
         }
       }
